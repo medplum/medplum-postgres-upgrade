@@ -4,7 +4,7 @@ This is intended to be a living document/checklist to aid you through your datab
 process. Copy it to somewhere that allows you to easily check-off the checklist items, write
 values, edit as necessary, and share with your team to follow along in realtime. We used Notion.
 
-For more information on this runbook, see our [blog post](TODO).
+For more information on this runbook, see our [blog post](https://www.medplum.com/blog/zero-downtime-postgres-major-version-upgrade).
 
 _Use this table as a centralized place to write down various values that will be needed throughout the upgrade process._
 
@@ -42,7 +42,7 @@ _Use this table as a centralized place to write down various values that will be
     
     - [ ]  Restart database to apply
     - [ ]  Disable RDS Proxy
-- [ ]  Provision PgBouncer server based on`medplum-ee/packages/pg-upgrade/README.md`
+- [ ]  Provision PgBouncer server based on`docs/pgbouncer-setup.md`
 - [ ]  Provision jumpbox server
     - [ ]  Install psql, Makefile, .pgpass, etc.
     - [ ]  Sync pg-upgrade package
