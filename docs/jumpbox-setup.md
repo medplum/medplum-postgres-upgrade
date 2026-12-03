@@ -1,4 +1,4 @@
-# Provisioning PgBouncer on an EC2 instance
+# Provisioning a jumpbox on an EC2 instance
 
 ## Launch an EC2 Instance
 
@@ -31,12 +31,14 @@ Network settings
 
 ## Server setup
 
-Update packages and install psql, make, [nvm](https://github.com/nvm-sh/nvm?tab=readme-ov-file#install--update-script), and [k6](https://grafana.com/docs/k6/latest/set-up/install-k6/#debianubuntu).
+Update packages and install psql (version 18, from the [PostgreSQL apt repository](https://www.postgresql.org/download/linux/ubuntu/) since Ubuntu 24.04 only ships 16), make, [nvm](https://github.com/nvm-sh/nvm?tab=readme-ov-file#install--update-script), and [k6](https://grafana.com/docs/k6/latest/set-up/install-k6/#debianubuntu).
 
 ```bash
 sudo apt update
 sudo apt upgrade -y
-sudo apt install -y postgresql-client-16 make
+sudo apt install -y postgresql-common make
+sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh
+sudo apt install -y postgresql-client-18
 
 curl -o- https://raw.githubusercontent.com/nvm-sh/nvm/v0.40.1/install.sh | bash
 
@@ -64,6 +66,20 @@ used by `psql` and other postgres clients for sourcing database credentials:
 *:5432:pgbouncer:pgbouncer_admin:<pgbouncer_admin-password>
 ```
 
+The switchover script SSHes onto the PgBouncer server as `ubuntu` using the private key at
+`~/.ssh/pgbouncer_key` (hardcoded in `src/switchover.ts`). Copy the private key of the PgBouncer
+instance's key pair onto the jumpbox, lock down its permissions, and verify `sudo` works over SSH;
+this also records the PgBouncer host key in `~/.ssh/known_hosts`:
+
+```bash
+# from your machine
+scp <pgbouncer-key-pair>.pem jumpbox:~/.ssh/pgbouncer_key
+
+# on the jumpbox
+chmod 600 ~/.ssh/pgbouncer_key
+ssh -i ~/.ssh/pgbouncer_key ubuntu@<pgbouncer-host> sudo service pgbouncer status
+```
+
 Install NodeJS, clone this repository, install dependencies,
 and set database connection details:
 
@@ -88,5 +104,5 @@ make psql-green
 make psql-proxy
 make psql-pgbouncer
 
-npm run switch
+npm run switchover -- --equivalency-start "$(date -u -d '-1 hour' '+%Y-%m-%d %H:%M:%S')"
 ```
