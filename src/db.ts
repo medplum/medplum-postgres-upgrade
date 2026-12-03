@@ -300,14 +300,19 @@ export async function getReplicationLagForSlot(client: Client, slotName: string)
   return slotRow.diff_bytes;
 }
 
-type SequenceLastValueRow = { schemaname: string; sequencename: string; last_value: number };
+type SequenceLastValueRow = { schemaname: string; sequencename: string; last_value: number | null; readable: boolean };
 export async function getSequenceLast(client: Client): Promise<QueryResult<SequenceLastValueRow>> {
+  // pg_sequences.last_value is NULL when the sequence has never been used OR the current user lacks SELECT/USAGE on it
   const results = await client.query<SequenceLastValueRow>(
-    `SELECT schemaname, sequencename, last_value FROM pg_sequences where schemaname = 'public'`
+    `SELECT schemaname, sequencename, last_value,
+       has_sequence_privilege(format('%I.%I', schemaname, sequencename), 'SELECT,USAGE') AS readable
+     FROM pg_sequences WHERE schemaname = 'public'`
   );
 
   for (const row of results.rows) {
-    row.last_value = parseInt(row.last_value.toString(), 10);
+    if (row.last_value !== null) {
+      row.last_value = parseInt(row.last_value.toString(), 10);
+    }
   }
 
   return results;

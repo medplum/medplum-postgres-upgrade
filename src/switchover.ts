@@ -1,6 +1,7 @@
 import { program } from 'commander';
 import { NodeSSH } from 'node-ssh';
 import { Client } from 'pg';
+import format from 'pg-format';
 import {
   BlueConnection,
   checkDataEquivalency,
@@ -174,12 +175,14 @@ export async function cutover({
 }
 
 type SequenceInfo = {
-  table: string;
-  column: string;
-  blueSequenceLastValue: number;
-  largestBlue: number;
-  largestGreen: number;
+  sequence: string;
+  table: string | null;
+  column: string | null;
+  blueSequenceLastValue: number | null;
+  largestBlue: number | null;
+  largestGreen: number | null;
 };
+type SequenceOwner = { schemaname: string; tablename: string; columnname: string };
 type SynchronizeSequencesParams = { blueClient: Client; greenClient: Client; isPrecheck: boolean; dryRun: boolean };
 async function synchronizeSequences({
   blueClient,
@@ -189,60 +192,72 @@ async function synchronizeSequences({
 }: SynchronizeSequencesParams): Promise<SequenceInfo[]> {
   const blueLastValues = await getSequenceLast(blueClient);
 
-  const sequenceColumns = await Promise.all(
-    blueLastValues.rows.map((row) => {
-      return blueClient.query(
-        `SELECT d.refobjid::regclass as tablename, a.attname as columnname
-         FROM   pg_depend d
-         JOIN   pg_attribute a ON a.attrelid = d.refobjid AND a.attnum = d.refobjsubid
-         WHERE  d.objid = $1::regclass
-         AND    d.refobjsubid > 0
-         AND    d.classid = 'pg_class'::regclass`,
-        [`"${row.schemaname}"."${row.sequencename}"`]
-      );
-    })
-  );
+  const sequenceInfo = await Promise.all(
+    blueLastValues.rows.map(async (row): Promise<SequenceInfo> => {
+      const sequence = format('%I.%I', row.schemaname, row.sequencename);
+      if (!row.readable) {
+        throw new Error(`Missing SELECT/USAGE privilege on sequence ${sequence}; cannot read its last value`);
+      }
 
-  const [greenLargestValues, blueLargestValues] = await Promise.all(
-    [greenClient, blueClient].map((client) => {
-      return Promise.all(
-        sequenceColumns.map(async (column, idx) => {
-          const { schemaname, sequencename } = blueLastValues.rows[idx];
-          if (column.rows.length !== 1) {
-            throw new Error(`Expect one column using sequence ${sequencename} but got ` + JSON.stringify(column.rows));
-          }
-          const { tablename, columnname } = column.rows[0];
-          const results = await client.query(
-            `SELECT ${columnname} FROM "${schemaname}".${tablename} ORDER BY ${columnname} DESC LIMIT 1`
-          );
-          for (const row of results.rows) {
-            row[columnname] = parseInt(row[columnname].toString(), 10);
-          }
-          return results;
+      // serial, identity, and OWNED BY sequences have exactly one owning column; unowned sequences have none
+      const owners = await blueClient.query<SequenceOwner>(
+        `SELECT n.nspname AS schemaname, c.relname AS tablename, a.attname AS columnname
+         FROM   pg_depend d
+         JOIN   pg_class c ON c.oid = d.refobjid
+         JOIN   pg_namespace n ON n.oid = c.relnamespace
+         JOIN   pg_attribute a ON a.attrelid = d.refobjid AND a.attnum = d.refobjsubid
+         WHERE  d.classid = 'pg_class'::regclass
+         AND    d.objid = $1::regclass
+         AND    d.refclassid = 'pg_class'::regclass
+         AND    d.refobjsubid > 0`,
+        [sequence]
+      );
+      if (owners.rows.length > 1) {
+        throw new Error(`Expected at most one column owning sequence ${sequence} but got ` + JSON.stringify(owners.rows));
+      }
+
+      const owner = owners.rows[0];
+      if (!owner) {
+        return {
+          sequence,
+          table: null,
+          column: null,
+          blueSequenceLastValue: row.last_value,
+          largestBlue: null,
+          largestGreen: null,
+        };
+      }
+
+      // MAX() yields one row (NULL) for an empty table and ignores NULLs, unlike ORDER BY ... DESC LIMIT 1
+      const maxQuery = format('SELECT MAX(%I) AS max FROM %I.%I', owner.columnname, owner.schemaname, owner.tablename);
+      const [largestBlue, largestGreen] = await Promise.all(
+        [blueClient, greenClient].map(async (client) => {
+          const result = await client.query<{ max: string | number | null }>(maxQuery);
+          const max = result.rows[0].max;
+          return max === null ? null : parseInt(max.toString(), 10);
         })
       );
+
+      return {
+        sequence,
+        table: owner.tablename,
+        column: owner.columnname,
+        blueSequenceLastValue: row.last_value,
+        largestBlue,
+        largestGreen,
+      };
     })
   );
 
-  const sequenceInfo: SequenceInfo[] = [];
-  const errors: string[] = [];
-  for (let i = 0; i < greenLargestValues.length; i++) {
-    const greenLargestValue = greenLargestValues[i];
-    const blueLargestValue = blueLargestValues[i];
-    if (greenLargestValue.rows.length !== 1) {
-      errors.push('Expected one row for green largest value: ' + JSON.stringify(greenLargestValue.rows));
-    }
-    const { tablename, columnname } = sequenceColumns[i].rows[0];
-    const largestGreen = greenLargestValue.rows[0][columnname];
-    const largestBlue = blueLargestValue.rows[0][columnname];
-    const blueSequenceLastValue = blueLastValues.rows[i].last_value;
-    sequenceInfo.push({ table: tablename, column: columnname, blueSequenceLastValue, largestBlue, largestGreen });
-    if (largestGreen > blueSequenceLastValue) {
-      errors.push(
-        `Green ${tablename}.${columnname} has larger sequence value than blue: ` + JSON.stringify(greenLargestValue)
-      );
-    }
-  }
+  const errors = sequenceInfo
+    .filter(
+      ({ blueSequenceLastValue, largestGreen }) =>
+        blueSequenceLastValue !== null && largestGreen !== null && largestGreen > blueSequenceLastValue
+    )
+    .map(
+      (info) =>
+        `Green ${info.table}.${info.column} has larger value than blue sequence ${info.sequence}: ${info.largestGreen} > ${info.blueSequenceLastValue}`
+    );
 
   if (errors.length) {
     throw new Error('Sequence synchronization errors: ' + errors.join('\n'));
@@ -254,23 +269,26 @@ async function synchronizeSequences({
 
   console.log('Synchronizing sequences...');
   const updates = await Promise.all(
-    blueLastValues.rows.map((row) => {
-      const lastValueStr = row.last_value.toString();
+    sequenceInfo.map(async ({ sequence, blueSequenceLastValue }) => {
+      if (blueSequenceLastValue === null) {
+        // never used on blue; green only receives replicated writes, so its copy is equally untouched
+        return `Skipped sequence never used on blue: ${sequence}`;
+      }
 
-      const query = `SELECT setval($1, $2)`;
-      const values = [`"${row.schemaname}"."${row.sequencename}"`, lastValueStr];
-
+      const query = 'SELECT setval($1, $2)';
+      const values = [sequence, blueSequenceLastValue.toString()];
       if (dryRun) {
         console.log(DRY_RUN_PREFIX + `Would execute query on green: ${query} with values ${values}`);
-        return Promise.resolve({ rows: [{ setval: lastValueStr }] });
-      } else {
-        return greenClient.query(query, values);
+        return `Updated sequence ${sequence}: ${values[1]}`;
       }
+
+      const result = await greenClient.query<{ setval: string }>(query, values);
+      return `Updated sequence ${sequence}: ${result.rows[0].setval}`;
     })
   );
 
   for (const update of updates) {
-    console.log(prefix(dryRun) + 'Updated sequence:', JSON.stringify(update.rows));
+    console.log(prefix(dryRun) + update);
   }
   return sequenceInfo;
 }
