@@ -1,6 +1,7 @@
+import { program } from 'commander';
 import { Client } from 'pg';
 import { checkConnectivity, checkDataEquivalency, connectAll, DBClients, getConnections, getSequenceLast } from './db';
-import { shutdown } from './utils';
+import { equivalencyStartOption, shutdown } from './utils';
 
 let clients: DBClients;
 
@@ -8,7 +9,7 @@ const TEST_GET_CONNECTIONS = true;
 const TEST_SEQUENCE_STATEMENTS = true;
 const TEST_DATA_EQUIVALENCE = true;
 
-async function main(): Promise<void> {
+async function main(equivalencyStart: string): Promise<void> {
   clients = await connectAll();
 
   const checkResults = await checkConnectivity({
@@ -26,10 +27,9 @@ async function main(): Promise<void> {
   }
 
   if (TEST_DATA_EQUIVALENCE) {
-    const startTimestamp = '2024-10-21 15:00:00'; // adjust to be 30 minutes before clone created; in UTC
     await checkDataEquivalency({
       tableName: 'AuditEvent',
-      startTimestamp,
+      startTimestamp: equivalencyStart,
       blueClient: clients.blue,
       greenClient: clients.green,
     });
@@ -53,7 +53,11 @@ async function testSequenceStatements(client: Client): Promise<void> {
 }
 
 if (require.main === module) {
-  main()
+  program.addOption(equivalencyStartOption);
+  program.parse(process.argv);
+  const { equivalencyStart } = program.opts<{ equivalencyStart: string }>();
+
+  main(equivalencyStart)
     .catch((err) => {
       console.error('Error', err);
       process.exit(1);

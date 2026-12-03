@@ -15,7 +15,7 @@ import {
   resumeDatabase,
   sleep,
 } from './db';
-import { DRY_RUN_PREFIX, prefix, shutdown, yesOrNo } from './utils';
+import { DRY_RUN_PREFIX, equivalencyStartOption, prefix, shutdown, yesOrNo } from './utils';
 
 type CutoverParams = {
   dbName: 'medplum';
@@ -26,6 +26,7 @@ type CutoverParams = {
   greenClient: Client;
   dryRun: boolean;
   resourceMinimums: { Patient: number };
+  equivalencyStart: string;
 };
 
 let ssh: NodeSSH | undefined;
@@ -39,6 +40,7 @@ export async function cutover({
   greenClient,
   dryRun,
   resourceMinimums,
+  equivalencyStart,
 }: CutoverParams): Promise<boolean> {
   ssh = new NodeSSH();
 
@@ -89,10 +91,9 @@ export async function cutover({
   }
 
   console.log();
-  const startTimestamp = '2024-10-21 15:00:00'; // 30 minutes before clone created
   await checkDataEquivalency({
     tableName: 'AuditEvent',
-    startTimestamp,
+    startTimestamp: equivalencyStart,
     blueClient,
     greenClient,
   });
@@ -493,9 +494,10 @@ function logClientStatus(): void {
 if (require.main === module) {
   program.option('--dry-run', 'Runs in Dry Run mode', true);
   program.option('--no-dry-run', 'Does NOT run in Dry Run mode');
+  program.addOption(equivalencyStartOption);
   program.parse(process.argv);
 
-  const { dryRun } = program.opts<{ dryRun: boolean }>();
+  const { dryRun, equivalencyStart } = program.opts<{ dryRun: boolean; equivalencyStart: string }>();
   console.log(`dryRun=${dryRun}\n`);
 
   console.log('Connecting postgres clients...');
@@ -527,6 +529,7 @@ if (require.main === module) {
         replicationSlotName: 'my_replication_slot',
         dryRun: dryRun ?? true,
         resourceMinimums: { Patient: 100000 },
+        equivalencyStart,
       })
         .catch(exit)
         .finally(() => {
