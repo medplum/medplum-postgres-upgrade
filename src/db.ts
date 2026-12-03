@@ -383,6 +383,13 @@ export async function checkDataEquivalency({
     throw new Error(`${prefix} mismatch row count blue: ${blueResults.rows.length} green: ${greenResults.rows.length}`);
   }
 
+  if (blueResults.rows.length === 0) {
+    throw new Error(
+      `${prefix} no rows with lastUpdated between ${startTimestamp} and ${endTimestamp}; nothing was compared. ` +
+        'Use an earlier --equivalency-start or a table this environment writes to.'
+    );
+  }
+
   type Mismatch = { n: number; blue: string; green: string };
   const mismatchedRows: Mismatch[] = [];
   for (let i = 0; i < blueResults.rows.length; i++) {
