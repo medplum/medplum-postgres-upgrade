@@ -6,18 +6,20 @@ values, edit as necessary, and share with your team to follow along in realtime.
 
 For more information on this runbook, see our [blog post](https://www.medplum.com/blog/zero-downtime-postgres-major-version-upgrade).
 
-_Use this table as a centralized place to write down various values that will be needed throughout the upgrade process._
+_Use this table as a centralized place to write down various values that will be needed throughout the upgrade process.
+Secret and SSM parameter names in this runbook are from the previous upgrade; confirm the current names before relying on them._
 
 | Item | Value |
 | --- | --- |
 | Jumpbox host |  |
 | PgBouncer host |  |
 | Added SG rules |  |
-| green cluster writer host | e.g. medplumstack-backenddatabase-pg16-cluster.cluster-xxxxxxxxxxxx.us-east-1.rds.amazonaws.com |
+| green cluster writer host | e.g. medplumstack-backenddatabase-pg18-cluster.cluster-xxxxxxxxxxxx.us-east-1.rds.amazonaws.com |
 | green subnet group name |  |
 | green security group ID |  |
 | blue create replication slot output | e.g. (my_replication_slot,0/F0407060)  |
 | green initial LSN | e.g. 0/F09A41E0 |
+| equivalency start (UTC) | e.g. 2026-12-10 15:00:00 (~30 minutes before green clone created) |
 | extensions upgraded | e.g. pg_trgm 1.4 --> 1.6 |
 | ReaderDatabaseSecret value | e.g. arn:aws:secretsmanager:us-east-1:123412341234:secret:MedplumProdDatabaseReaderInstance-xxxxxx |
 | DB secret w/ blue |  |
@@ -29,9 +31,14 @@ _Use this table as a centralized place to write down various values that will be
 
 ### 48+ hours ahead of maintenance window
 
-- [ ]  Update cluster parameter group to enable logical replication
-    - [ ]  Enable RDS Proxy
-    
+- [ ]  On blue, verify logical replication is enabled (it was left enabled after the previous upgrade, so no restart should be needed)
+
+    ```sql
+    SELECT name, setting FROM pg_settings WHERE name IN ('rds.logical_replication', 'max_replication_slots', 'max_wal_senders', 'max_logical_replication_workers', 'max_worker_processes');
+    ```
+
+    Expected values:
+
     ```json
     "rds.logical_replication": "1",
     "max_replication_slots": "25",
@@ -39,9 +46,24 @@ _Use this table as a centralized place to write down various values that will be
     "max_logical_replication_workers": "25",
     "max_worker_processes": "50",
     ```
-    
-    - [ ]  Restart database to apply
-    - [ ]  Disable RDS Proxy
+
+    - [ ]  If any differ, update the cluster parameter group and restart the database to apply (`rds.logical_replication` is static; the restart drops connections)
+- [ ]  Verify blue's engine version can be upgraded directly to the target version (e.g. 16.8 → 18.6)
+
+    ```bash
+    aws rds describe-db-engine-versions --engine aurora-postgresql --engine-version 16.8 \
+      --query 'DBEngineVersions[].ValidUpgradeTarget[?IsMajorVersionUpgrade].EngineVersion'
+    ```
+
+- [ ]  Create PG18 cluster and instance parameter groups (family `aurora-postgresql18`); green needs them for the major version upgrade and keeps them in production
+    - [ ]  Port every customized parameter from blue's PG16 groups; parameters removed in PG17 (`old_snapshot_threshold`, `db_user_namespace`, `trace_recovery_messages`) no longer exist
+
+    ```bash
+    aws rds describe-db-cluster-parameters --db-cluster-parameter-group-name <blue-cluster-param-group> --source user
+    aws rds describe-db-parameters --db-parameter-group-name <blue-instance-param-group> --source user
+    ```
+
+    - [ ]  Include the logical replication settings above so the next upgrade needs no restart
 - [ ]  Provision PgBouncer server based on`docs/pgbouncer-setup.md`
 - [ ]  Provision jumpbox server
     - [ ]  Install psql, Makefile, .pgpass, etc.
@@ -56,6 +78,8 @@ _Use this table as a centralized place to write down various values that will be
 
 ## 24 hours ahead of maintenance window
 
+- [ ]  Freeze deploys until cutover is complete; DDL is not replicated
+    - [ ]  Confirm no post-deploy migrations are pending or running, and none will start before cutover
 - [ ]  On blue, ensure all tables have PKEY or REPLICA IDENTITY FULL
     - [ ]  Run all `ALTER TABLE` statements output by the query below
     - [ ]  Verify no rows are returned by the query below
@@ -81,6 +105,19 @@ _Use this table as a centralized place to write down various values that will be
     ORDER BY schemaname, tablename;
     ```
     
+- [ ]  On blue, verify nothing in the `public` schema needs data that logical replication does not carry
+    - [ ]  Verify no rows are returned by the first query; unlogged tables and materialized views are not replicated
+    - [ ]  Verify the second query returns 0; large objects are not replicated
+
+    ```sql
+    SELECT relname, relkind, relpersistence
+    FROM pg_class c
+    JOIN pg_namespace n ON n.oid = c.relnamespace
+    WHERE n.nspname = 'public' AND (c.relpersistence = 'u' OR c.relkind = 'm');
+
+    SELECT count(*) FROM pg_largeobject_metadata;
+    ```
+
 - [ ]  On blue, create publication and replication slot:
     
     ```sql
@@ -92,33 +129,36 @@ _Use this table as a centralized place to write down various values that will be
     ```
     
 - [ ]  Write output from `pg_create_logical_replication_slot` query into `blue create replication slot output` in table above
-- [ ]  Create Subnets Group named like `medplum<name>-backenddatabaseclusterpg16subnets`
+- [ ]  Create Subnets Group named like `medplum<name>-backenddatabaseclusterpg18subnets`
     - [ ]  Supply a description
     - [ ]  Use correct VPC
     - [ ]  Match AZs and Subnets from previous subnets group
     - [ ]  Copy subnet group name in table above
-- [ ]  Create Security Group named like `Medplum<Name>-BackEndDatabaseCluterPG16SecurityGroup`
+- [ ]  Create Security Group named like `Medplum<Name>-BackEndDatabaseCluterPG18SecurityGroup`
     - [ ]  Inbound from MedplumSecurityGroup
     - [ ]  Use correct VPC
     - [ ]  Copy security group ID in table above
 - [ ]  Create green cluster via Actions -> Create clone
-    - [ ]  DB Instance Identifier `medplum<stackname>-backenddatabase-pg16`
+    - [ ]  DB Instance Identifier `medplum<stackname>-backenddatabase-pg18`
     - [ ]  Choose subnet group created above
     - [ ]  Choose security group created above
     - [ ]  Specify Initial database name as `medplum`
     - [ ]  Log exports > check PostgreSQL log
     - [ ]  Enable deletion protection
     - [ ]  Write green cluster host into `green cluster writer host` in table above
+    - [ ]  Write ~30 minutes before the clone creation time (UTC) into `equivalency start` in table above
 - [ ]  On green, obtain initial LSN of green writer BEFORE starting version upgrade
     - [ ]  Sanity check it is larger than value in `blue create replication slot output` from table above
 
     
-    ```bash
-    # if on postgres <=12.9
-    ./get-start-lsn.sh <writer-db-instance-id>
-    
-    # if on postgres >=12.10
+    ```sql
+    -- Aurora PostgreSQL >= 12.10 (blue is 16.8)
     SELECT aurora_volume_logical_start_lsn();
+    ```
+
+    ```bash
+    # Fallback for Aurora PostgreSQL <= 12.9, or as a cross-check: use the "redo done at" LSN logged during the clone writer's first startup
+    ./scripts/get-initial-lsn.sh <writer-db-instance-id>
     ```
     
     - [ ]  Write LSN into `green initial LSN` in table above
@@ -132,7 +172,8 @@ _Use this table as a centralized place to write down various values that will be
     DROP PUBLICATION my_publication;
     ```
     
-- [ ]  On green, upgrade to desired Major version, e.g. 16.4
+- [ ]  On green, upgrade to desired Major version, e.g. 18.6
+    - [ ]  Choose the PG18 cluster and instance parameter groups created above
 - [ ]  On green, upgrade extensions to newest versions
     
     ```sql
@@ -142,7 +183,8 @@ _Use this table as a centralized place to write down various values that will be
     ALTER EXTENSION extension_name UPDATE TO 'new_version';
     ```
     
-- [ ]  On green, create subscription. transaction and SET LOCALs to prevent password being logged
+- [ ]  On green, create subscription. transaction and SET LOCALs to prevent password being logged.
+  `streaming = off` pins the behavior proven in the previous upgrade; PG18 changed the default to `parallel`.
     
     ```sql
     BEGIN;
@@ -150,7 +192,7 @@ _Use this table as a centralized place to write down various values that will be
     SET LOCAL log_min_duration_statement=-1;
     CREATE SUBSCRIPTION my_subscription 
     CONNECTION 'postgres://admin_user_name:admin_user_password@blue-host/database' PUBLICATION my_publication 
-    WITH (copy_data = false, create_slot = false, enabled = false, connect = true, slot_name = 'my_replication_slot');
+    WITH (copy_data = false, create_slot = false, enabled = false, connect = true, slot_name = 'my_replication_slot', streaming = off);
     COMMIT;
     ```
     
@@ -180,6 +222,8 @@ _Use this table as a centralized place to write down various values that will be
     
     - [ ]  Wait for `diff_size` and `diff_bytes` reach 0, replication has caught up.
 - [ ]  On green, analyze the database after replication has caught up. (staging took 20 minutes)
+    - PG18 upgrades retain most optimizer statistics, but not extended statistics (`CREATE STATISTICS`), and the retained statistics predate everything replicated since the clone; run it anyway.
+    - Treat errors as a cutover blocker: since PG17, ANALYZE runs index-expression functions with `search_path = pg_catalog, pg_temp`, so functions referencing unqualified `public` objects fail here.
     
     ```sql
     -- ANALYZE can take a while depending on the size of your database and server, so set a high timeout
@@ -200,7 +244,6 @@ _Use this table as a centralized place to write down various values that will be
 ## 1 hour before maintenance window
 
 - [ ]  Add readers to green cluster
-- [ ]  Remove RDS Proxy, `/medplum/${name}/databaseProxyEndpoint`, from server config if present
 - [ ]  Remove usage of readers from server config
     - [ ]  Copy arn stored in value of `/medplum/prod/ReaderDatabaseSecrets` to table above
     - [ ]  delete `/medplum/prod/ReaderDatabaseSecrets`
@@ -213,12 +256,12 @@ _Use this table as a centralized place to write down various values that will be
 ## Cutover during maintenance window
 
 - [ ]  Query CloudWatch logs for 500s
-- [ ]  Run `npx tsx src/cli.ts`
-- [ ]  Run `npx tsx src/cutover.ts --dry-run`
+- [ ]  Run `npm run dashboard` in a separate tmux pane
+- [ ]  Run `npx tsx src/switchover.ts --dry-run --equivalency-start '<equivalency start>'`
     - [ ]  Review output
 - [ ]  Start k6 constant.js script
 - [ ]  Wait for no elevated load, batch jobs, etc. before continuing
-- [ ]  Run `npx tsx src/cutover.ts --no-dry-run`
+- [ ]  Run `npx tsx src/switchover.ts --no-dry-run --equivalency-start '<equivalency start>'`
     - [ ]  Review output
 - [ ]  Ensure server working as expected
 - [ ]  Review Cloudwatch logs for 500s
@@ -276,8 +319,7 @@ _Use this table as a centralized place to write down various values that will be
     - [ ]  Delete Jumpbox security group
     - [ ]  Remove rules
 - [ ]  Update dashboards
-- [ ]  (optional) Disable logical replication on new cluster (requires reboot)
-    - [ ]  Is there actually a performance implication of leaving it enabled?
+- [ ]  Keep logical replication enabled on the new cluster (set in the PG18 parameter group) so the next upgrade skips the restart
 
 ### Helpful debugging queries
 
