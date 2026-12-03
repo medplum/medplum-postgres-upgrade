@@ -6,6 +6,7 @@
   "scripts": {
     "build": "tsc",
     "dashboard": "npx tsx src/dashboard.ts",
+    "lint": "eslint src",
     "test": "npx tsx src/test.ts",
     "switchover": "npx tsx src/switchover.ts",
     "sync-to-jumpbox": "scp -r src jumpbox:~/medplum-postgres-upgrade",
@@ -16,26 +17,8 @@
     "singleQuote": true,
     "trailingComma": "es5"
   },
-  "eslintConfig": {
-    "extends": [
-      "@medplum/eslint-config"
-    ],
-    "rules": {
-      "@typescript-eslint/explicit-function-return-type": "off"
-    },
-    "overrides": [
-      {
-        "files": [
-          "*.ts"
-        ],
-        "rules": {
-          "@typescript-eslint/explicit-function-return-type": 2
-        }
-      }
-    ]
-  },
   "devDependencies": {
-    "@medplum/eslint-config": "3.2.22",
+    "@medplum/eslint-config": "5.2.18",
     "@types/blessed": "0.1.25",
     "@types/pg": "8.11.10",
     "@types/pg-format": "1.0.5",
