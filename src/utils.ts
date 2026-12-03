@@ -1,3 +1,4 @@
+import { InvalidArgumentError, Option } from 'commander';
 import readline from 'node:readline';
 import { disconnectAll } from './db';
 
@@ -5,6 +6,18 @@ export const DRY_RUN_PREFIX = 'DRY RUN: ';
 export function prefix(dryRun: boolean): string {
   return dryRun ? DRY_RUN_PREFIX : '';
 }
+
+export const equivalencyStartOption = new Option(
+  '--equivalency-start <timestamp>',
+  'UTC timestamp ~30 minutes before the green clone was created; AuditEvent rows updated since then are compared between blue and green'
+)
+  .argParser((value: string) => {
+    if (Number.isNaN(Date.parse(value))) {
+      throw new InvalidArgumentError('Not a timestamp.');
+    }
+    return value;
+  })
+  .makeOptionMandatory();
 
 let terminal: readline.Interface;
 
