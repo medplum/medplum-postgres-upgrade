@@ -1,6 +1,7 @@
 import { program } from 'commander';
-import { Client } from 'pg';
-import { checkConnectivity, checkDataEquivalency, connectAll, DBClients, getConnections, getSequenceLast } from './db';
+import type { Client } from 'pg';
+import type { DBClients } from './db';
+import { checkConnectivity, checkDataEquivalency, connectAll, getConnections, getSequenceLast } from './db';
 import { equivalencyStartOption, shutdown } from './utils';
 
 let clients: DBClients;

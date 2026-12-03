@@ -1,6 +1,6 @@
 import { program } from 'commander';
 import { NodeSSH } from 'node-ssh';
-import { Client } from 'pg';
+import type { Client } from 'pg';
 import format from 'pg-format';
 import {
   BlueConnection,
