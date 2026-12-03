@@ -1,5 +1,6 @@
 import format from 'pg-format';
-import { Client, ClientConfig, QueryResult, types } from 'pg';
+import type { ClientConfig, QueryResult } from 'pg';
+import { Client, types } from 'pg';
 import { DRY_RUN_PREFIX } from './utils';
 import { readFileSync } from 'fs';
 

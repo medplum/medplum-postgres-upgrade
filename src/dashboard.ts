@@ -13,7 +13,7 @@ import {
   PgBouncerPoolsColumns,
   ReplicationLagColumns,
 } from './db';
-import { Client, QueryResultRow } from 'pg';
+import type { Client, QueryResultRow } from 'pg';
 
 const screen = blessed.screen({
   smartCSR: true,
