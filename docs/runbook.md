@@ -65,6 +65,12 @@ Secret and SSM parameter names in this runbook are from the previous upgrade; co
 
     - [ ]  Include the logical replication settings above so the next upgrade needs no restart
     - [ ]  Decide `rds.force_ssl`: Aurora PostgreSQL 17+ defaults it to 1 (16 defaults to 0), and `--source user` above does not list defaults. Check blue with `SHOW rds.force_ssl;`. If blue is 0, either set 0 explicitly in the PG18 cluster group, or make sure every client of green uses SSL: the `blue`/`green` entries in `db.config.json` (add `"ssl": { "rejectUnauthorized": false }`) and the Medplum servers' database config, which connect directly to green after cutover
+- [ ]  Set up security groups before provisioning PgBouncer and the jumpbox; see [Security groups](#security-groups) below
+    - [ ]  Create the jumpbox and PgBouncer security groups in the Medplum VPC
+    - [ ]  Add the rules marked "add" to the database security group
+    - [ ]  Copy PgBouncer SG ID above
+    - [ ]  Copy Jumpbox SG ID above
+    - [ ]  Copy rules added to the database security group above
 - [ ]  Provision PgBouncer server based on`docs/pgbouncer-setup.md`
 - [ ]  Provision jumpbox server
     - [ ]  Install psql, Makefile, .pgpass, etc.
@@ -72,10 +78,6 @@ Secret and SSM parameter names in this runbook are from the previous upgrade; co
     - [ ]  Test cutover script with expected failures since green does not exist
         - [ ]  Ensure SSH connectivity to PgBouncer
         - [ ]  Ensure Postgres connectivity to PgBouncer
-- [ ]  Update Security Groups to allow connectivity
-    - [ ]  Copy PgBouncer SG URL above
-    - [ ]  Copy Jumpbox SG URL above
-    - [ ]  Copy rules added to `Medplum<Name>-BackEndDatabaseClusterSecurityGroup` above
 
 ## 24 hours ahead of maintenance window
 
@@ -135,14 +137,14 @@ Secret and SSM parameter names in this runbook are from the previous upgrade; co
     - [ ]  Use correct VPC
     - [ ]  Match AZs and Subnets from previous subnets group
     - [ ]  Copy subnet group name in table above
-- [ ]  Create Security Group named like `Medplum<Name>-BackEndDatabaseCluterPG18SecurityGroup`
-    - [ ]  Inbound from MedplumSecurityGroup
+- [ ]  Create Security Group named like `Medplum<Name>-BackEndDatabaseCluterPG18SecurityGroup`, or skip this and choose blue's database security group when cloning
+    - [ ]  Same inbound rules as the database security group; see [Security groups](#security-groups) below
     - [ ]  Use correct VPC
     - [ ]  Copy security group ID in table above
 - [ ]  Create green cluster via Actions -> Create clone
     - [ ]  DB Instance Identifier `medplum<stackname>-backenddatabase-pg18`
     - [ ]  Choose subnet group created above
-    - [ ]  Choose security group created above
+    - [ ]  Choose security group created above, or blue's database security group
     - [ ]  Specify Initial database name as `medplum`
     - [ ]  Log exports > check PostgreSQL log
     - [ ]  Enable deletion protection
@@ -316,11 +318,35 @@ Secret and SSM parameter names in this runbook are from the previous upgrade; co
 - [ ]  Shutdown/terminate PgBouncer server
 - [ ]  Shutdown/terminate jumpbox
 - [ ]  Clean up security groups
+    - [ ]  Remove rules added to the database security group first; a security group referenced by another group's rule cannot be deleted
     - [ ]  Delete PgBouncer security group
     - [ ]  Delete Jumpbox security group
-    - [ ]  Remove rules
 - [ ]  Update dashboards
 - [ ]  Keep logical replication enabled on the new cluster (set in the PG18 parameter group) so the next upgrade skips the restart
+
+### Security groups
+
+Every security group must be in the Medplum VPC. The EC2 launch form defaults to the region's default VPC; change it before
+selecting security groups, or the form rejects them.
+
+| Security group | Attach to | Direction | Port | Peer | Purpose | Status |
+| --- | --- | --- | --- | --- | --- | --- |
+| Jumpbox, e.g. `Medplum<Name>-Jumpbox` | jumpbox | inbound | TCP 22 | your IP (/32) | SSH to the jumpbox | add (new SG) |
+| Jumpbox | jumpbox | outbound | all | `0.0.0.0/0` | psql, SSH, and apt from the jumpbox | default |
+| PgBouncer, e.g. `Medplum<Name>-PgBouncer` | PgBouncer | inbound | TCP 22 | jumpbox SG | switchover script SSHes in to swap the config and reload | add (new SG) |
+| PgBouncer | PgBouncer | outbound | all | `0.0.0.0/0` | PgBouncer to blue and green; apt through the NAT gateway | default; required |
+| Database, the SG on blue | blue, PgBouncer, and optionally green | inbound | TCP 5432 | `MedplumSecurityGroup` | Medplum servers to PgBouncer, and to green after cutover | existing |
+| Database | blue, PgBouncer, and optionally green | inbound | TCP 5432 | jumpbox SG | psql, switchover script, and dashboard to blue, green, and PgBouncer | add if missing |
+| Database | blue, PgBouncer, and optionally green | inbound | TCP 5432 | PgBouncer SG | PgBouncer to blue and green | add |
+| Database | blue, PgBouncer, and optionally green | inbound | TCP 5432 | other existing database clients | keep whatever else already connects to blue | existing |
+
+- A security group does not let its members reach each other unless one of its rules names the group itself as the source;
+  only a VPC's default security group has that rule built in. Attaching the database security group to PgBouncer gives
+  PgBouncer that group's inbound rules, but PgBouncer can only reach blue because of the rule allowing the PgBouncer security group.
+- An instance's allowed traffic is the union of its security groups' rules. The database security group may have no outbound
+  rules, so the PgBouncer security group must keep its default allow-all outbound rule.
+- Green needs the database security group's inbound rules: attach the database security group to green when cloning,
+  or add the same rules to green's own security group.
 
 ### Helpful debugging queries
 
