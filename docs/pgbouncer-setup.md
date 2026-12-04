@@ -17,7 +17,7 @@ Instance type - current generation general purpose. PgBouncer is single-threaded
 Key pair - up to you
 
 Network settings
-  VPC - Your Medplum cluster's VPC
+  VPC - Your Medplum cluster's VPC; the launch form defaults to the default VPC, so change it before selecting security groups
     "Medplum<Name>/BackEnd/VPC
 
   Subnet - Collocated with your RDS writer node's AZ, e.g. us-west2a
@@ -25,12 +25,9 @@ Network settings
   Auto-assign public IP - Should NOT have a Public IP since it's in private subnet
     Disable
 
-  Firewall (security groups)
-    Select existing security group
-
-  Common security groups
-    Medplum<Name>-BackEndDatabaseClusterSecurityGroup - same security group as RDS nodes
-    <SomeSGAllowingSSH> - Ideally limited to a bastion/jumpbox
+  Firewall (security groups) - select existing security groups; their rules are in "Security groups" in docs/runbook.md
+    Medplum<Name>-PgBouncer - create it first; SSH from the jumpbox security group only
+    <database security group> - the security group on your RDS cluster
 ```
 
 `m8a.2xlarge` has 8 physical cores at 4.5 GHz and 3.75 Gbps baseline / 15 Gbps burst network bandwidth; the `m5.2xlarge`
