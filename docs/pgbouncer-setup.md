@@ -5,14 +5,14 @@
 The choices we used when launching an instance:
 
 ```
-AMI - latest Ubuntu LTS:
+AMI - Ubuntu 24.04 LTS, not 26.04; its PgBouncer 1.22 is the version proven with the switchover script:
   Ubuntu Server 24.04 LTS (HVM), SSD Volume Type
 
 Architecture - thd default 64-bit (x86)
   x86_64
 
-Instance type - current generation general purpose, e.g. m5. Network bandwidth is most important. Err on the side of over-provisioning.
-  m5.2xlarge
+Instance type - current generation general purpose. PgBouncer is single-threaded, so per-core speed and network bandwidth matter most. Err on the side of over-provisioning.
+  m8a.2xlarge
 
 Key pair - up to you
 
@@ -32,6 +32,18 @@ Network settings
     Medplum<Name>-BackEndDatabaseClusterSecurityGroup - same security group as RDS nodes
     <SomeSGAllowingSSH> - Ideally limited to a bastion/jumpbox
 ```
+
+`m8a.2xlarge` has 8 physical cores at 4.5 GHz and 3.75 Gbps baseline / 15 Gbps burst network bandwidth; the `m5.2xlarge`
+we used previously has 2.5 / 10 Gbps. PgBouncer must be in your RDS writer's AZ, and newer instance families are not offered
+in every AZ. Confirm the instance type is offered there before launching:
+
+```bash
+aws ec2 describe-instance-type-offerings --region <region> --location-type availability-zone \
+  --filters Name=instance-type,Values=m8a.2xlarge --query 'InstanceTypeOfferings[].Location'
+```
+
+If it isn't, use `m8i.2xlarge`, which has the same network bandwidth. Avoid `-flex` variants here; their baseline network
+bandwidth is half that of the non-flex equivalent.
 
 ## Server setup
 
