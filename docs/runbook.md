@@ -72,6 +72,7 @@ Secret and SSM parameter names in this runbook are from the previous upgrade; co
     - [ ]  Copy Jumpbox SG ID above
     - [ ]  Copy rules added to the database security group above
 - [ ]  Provision PgBouncer server based on`docs/pgbouncer-setup.md`
+    - [ ]  On PgBouncer, verify `sudo apt update` and `nc -zv <blue-host> 5432` succeed; see "Verify network access" in `docs/pgbouncer-setup.md`
 - [ ]  Provision jumpbox server
     - [ ]  Install psql, Makefile, .pgpass, etc.
     - [ ]  Sync pg-upgrade package
@@ -150,6 +151,7 @@ Secret and SSM parameter names in this runbook are from the previous upgrade; co
     - [ ]  Enable deletion protection
     - [ ]  Write green cluster host into `green cluster writer host` in table above
     - [ ]  Write ~30 minutes before the clone creation time (UTC) into `equivalency start` in table above
+    - [ ]  On PgBouncer, verify `nc -zv <green-host> 5432` succeeds
 - [ ]  On green, obtain initial LSN of green writer BEFORE starting version upgrade
     - [ ]  Sanity check it is larger than value in `blue create replication slot output` from table above
 
