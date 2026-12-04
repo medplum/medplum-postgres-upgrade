@@ -6,13 +6,13 @@ The choices we used when launching an instance:
 
 ```
 AMI - latest Ubuntu LTS:
-  Ubuntu Server 24.04 LTS (HVM), SSD Volume Type
+  Ubuntu Server 26.04 LTS (HVM), SSD Volume Type
 
 Architecture - thd default 64-bit (x86)
   x86_64
 
-Instance type
-  m5.xlarge
+Instance type - current generation general purpose with 16 GiB memory; don't go smaller, the data equivalency check holds its whole comparison window in memory
+  m8a.xlarge
 
 Key pair - up to you
 
@@ -29,24 +29,31 @@ Network settings
     Inbound Security Group Rules: Add SSH w/ "My IP" as source type
 ```
 
+The jumpbox must be in your RDS writer's AZ, and newer instance families are not offered in every AZ. Confirm
+the instance type is offered there before launching:
+
+```bash
+aws ec2 describe-instance-type-offerings --region <region> --location-type availability-zone \
+  --filters Name=instance-type,Values=m8a.xlarge --query 'InstanceTypeOfferings[].Location'
+```
+
+If it isn't, use `m8i.xlarge` or `m8i-flex.xlarge`; any current generation x86_64 instance with 4 vCPUs and 16 GiB works.
+
 ## Server setup
 
-Update packages and install psql (version 18, from the [PostgreSQL apt repository](https://www.postgresql.org/download/linux/ubuntu/) since Ubuntu 24.04 only ships 16), make, [nvm](https://github.com/nvm-sh/nvm?tab=readme-ov-file#install--update-script), and [k6](https://grafana.com/docs/k6/latest/set-up/install-k6/#debianubuntu).
+Update packages and install psql 18, make, [nvm](https://github.com/nvm-sh/nvm?tab=readme-ov-file#install--update-script), and [k6](https://grafana.com/docs/k6/latest/set-up/install-k6/#debianubuntu).
 
 ```bash
 sudo apt update
 sudo apt upgrade -y
-sudo apt install -y postgresql-common make
-sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh
-sudo apt install -y postgresql-client-18
+sudo apt install -y postgresql-client-18 make
 
-curl -o- https://raw.githubusercontent.com/nvm-sh/nvm/v0.40.1/install.sh | bash
+curl -o- https://raw.githubusercontent.com/nvm-sh/nvm/v0.41.0/install.sh | bash
 
-sudo gpg -k
-sudo gpg --no-default-keyring --keyring /usr/share/keyrings/k6-archive-keyring.gpg --keyserver hkp://keyserver.ubuntu.com:80 --recv-keys C5AD17C747E3415A3642D57D77C6C491D6AC1D69
+curl -fsSL https://dl.k6.io/key.gpg | sudo gpg --dearmor -o /usr/share/keyrings/k6-archive-keyring.gpg
 echo "deb [signed-by=/usr/share/keyrings/k6-archive-keyring.gpg] https://dl.k6.io/deb stable main" | sudo tee /etc/apt/sources.list.d/k6.list
-sudo apt-get update
-sudo apt-get install k6
+sudo apt update
+sudo apt install -y k6
 
 touch ~/.pgpass
 chmod 600 ~/.pgpass
@@ -54,7 +61,11 @@ chmod 600 ~/.pgpass
 sudo reboot
 ```
 
-Reconnect after the server reboots; usually takes just a few seconds.
+Reconnect after the server reboots; usually takes just a few seconds. If `apt update` rejected the k6 repository's
+signature, install the standalone k6 binary from [GitHub releases](https://github.com/grafana/k6/releases) instead.
+
+The runbook's `aws` commands and `scripts/get-initial-lsn.sh` don't need to run on the jumpbox; run them from wherever
+you have AWS credentials, such as your laptop or AWS CloudShell.
 
 Specify database usernames and passwords in `~/.pgpass`; a well-known file
 used by `psql` and other postgres clients for sourcing database credentials:
@@ -93,8 +104,8 @@ cp db.config.template.json db.config.json
 echo "Please specify database connection details in db.config.json AND Makefile"
 ```
 
-Verify postgres connectivity by attempting to connect to your blue, green , and
-PbBouncer databases. You can also safely run the switchover script (it runs in dry run
+Verify postgres connectivity by attempting to connect to your blue, green, and
+PgBouncer databases. You can also safely run the switchover script (it runs in dry run
 mode by default) to further verify connectivity and start verifying switchover preconditions
 if appropriate:
 
@@ -104,5 +115,5 @@ make psql-green
 make psql-proxy
 make psql-pgbouncer
 
-npm run switchover -- --equivalency-start "$(date -u -d '-1 hour' '+%Y-%m-%d %H:%M:%S')"
+npm run switchover -- --equivalency-start "$(node -e 'console.log(new Date(Date.now() - 3600e3).toISOString())')"
 ```
