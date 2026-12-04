@@ -44,6 +44,23 @@ bandwidth is half that of the non-flex equivalent.
 
 ## Server setup
 
+### Verify network access
+
+Before installing anything, confirm the two network paths PgBouncer needs that SSHing in does not exercise:
+
+```
+# outbound internet through the NAT gateway, needed for apt; hangs if the private subnet has no NAT route
+sudo apt update
+
+# PgBouncer to blue on 5432; should print "succeeded", times out if the database security group
+# lacks the rule allowing the PgBouncer security group
+nc -zv <BLUE-rds-cluster-endpoint-goes-here> 5432
+```
+
+Once green exists, repeat the `nc` check against the green cluster endpoint.
+
+### Install PgBouncer
+
 Update packages and install pgbouncer. Note that a somewhat outdated version of PgBouncer is available
 in the default Ubuntu apt repositories.
 
