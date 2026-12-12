@@ -3,13 +3,19 @@
     "host": "<blue-database-host>",
     "port": 5432,
     "database": "medplum",
-    "user": "<username>"
+    "user": "<username>",
+    "ssl": {
+      "rejectUnauthorized": false
+    }
   },
   "green": {
     "host": "<green-database-host>",
     "port": 5432,
     "database": "medplum",
-    "user": "<username>"
+    "user": "<username>",
+    "ssl": {
+      "rejectUnauthorized": false
+    }
   },
   "proxy": {
     "host": "<pgbouncer-host>",

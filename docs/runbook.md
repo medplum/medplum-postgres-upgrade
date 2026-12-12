@@ -64,7 +64,7 @@ Secret and SSM parameter names in this runbook are from the previous upgrade; co
     ```
 
     - [ ]  Include the logical replication settings above so the next upgrade needs no restart
-    - [ ]  Decide `rds.force_ssl`: Aurora PostgreSQL 17+ defaults it to 1 (16 defaults to 0), and `--source user` above does not list defaults. Check blue with `SHOW rds.force_ssl;`. If blue is 0, either set 0 explicitly in the PG18 cluster group, or make sure every client of green uses SSL: the `blue`/`green` entries in `db.config.json` (add `"ssl": { "rejectUnauthorized": false }`) and the Medplum servers' database config, which connect directly to green after cutover
+    - [ ]  Decide `rds.force_ssl`: Aurora PostgreSQL 17+ defaults it to 1 (16 defaults to 0), and `--source user` above does not list defaults. Check blue with `SHOW rds.force_ssl;`. If blue is 0, either set 0 explicitly in the PG18 cluster group, or make sure the Medplum servers' database config uses SSL, since they connect directly to green after cutover. This repo's scripts already connect with SSL (see `db.config.template.json`)
 - [ ]  Set up security groups before provisioning PgBouncer and the jumpbox; see [Security groups](#security-groups) below
     - [ ]  Create the jumpbox and PgBouncer security groups in the Medplum VPC
     - [ ]  Add the rules marked "add" to the database security group
