@@ -47,7 +47,7 @@ Update packages and install psql 18, make, [nvm](https://github.com/nvm-sh/nvm?t
 ```bash
 sudo apt update
 sudo apt upgrade -y
-sudo apt install -y postgresql-client-18 make
+sudo apt install -y postgresql-client-18 make rsync
 
 curl -o- https://raw.githubusercontent.com/nvm-sh/nvm/v0.41.0/install.sh | bash
 
@@ -92,17 +92,37 @@ chmod 600 ~/.ssh/pgbouncer_key
 ssh -i ~/.ssh/pgbouncer_key ubuntu@<pgbouncer-host> sudo service pgbouncer status
 ```
 
-Install NodeJS, clone this repository, install dependencies,
-and set database connection details:
+On your machine, add an SSH alias named `jumpbox`; `npm run sync-to-jumpbox` and the `scp` above use it:
+
+```
+# ~/.ssh/config
+Host jumpbox
+  HostName <jumpbox-public-ip-or-dns>
+  User ubuntu
+  IdentityFile ~/.ssh/<jumpbox-key-pair>.pem
+```
+
+On the jumpbox, install NodeJS:
 
 ```bash
-git clone https://github.com/medplum/medplum-postgres-upgrade.git
-cd medplum-postgres-upgrade
 nvm install v22
-npm ci
+```
 
+From your machine, sync this repository to the jumpbox. The first sync also installs dependencies with `npm ci`:
+
+```bash
+npm run sync-to-jumpbox
+```
+
+Re-run it whenever you change code locally; it only copies changed files, runs `npm ci` only when
+`package.json` or `package-lock.json` changed, and never touches `db.config.json`, `node_modules`, or k6
+output on the jumpbox. Preview with `npm run sync-to-jumpbox -- --dry-run`.
+
+On the jumpbox, set database connection details; the `make psql-*` targets read them from `db.config.json` too:
+
+```bash
+cd medplum-postgres-upgrade
 cp db.config.template.json db.config.json
-echo "Please specify database connection details in db.config.json AND Makefile"
 ```
 
 Verify postgres connectivity by attempting to connect to your blue, green, and

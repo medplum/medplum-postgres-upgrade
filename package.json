@@ -9,8 +9,7 @@
     "lint": "eslint src",
     "test": "npx tsx src/test.ts",
     "switchover": "npx tsx src/switchover.ts",
-    "sync-to-jumpbox": "scp -r src jumpbox:~/medplum-postgres-upgrade",
-    "sync-to-jumpbox:full": "scp -r * jumpbox:~/medplum-postgres-upgrade"
+    "sync-to-jumpbox": "scripts/sync-to-jumpbox.sh"
   },
   "prettier": {
     "printWidth": 120,
