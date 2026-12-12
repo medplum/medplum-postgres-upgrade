@@ -74,8 +74,8 @@ Secret and SSM parameter names in this runbook are from the previous upgrade; co
 - [ ]  Provision PgBouncer server based on`docs/pgbouncer-setup.md`
     - [ ]  On PgBouncer, verify `sudo apt update` and `nc -zv <blue-host> 5432` succeed; see "Verify network access" in `docs/pgbouncer-setup.md`
 - [ ]  Provision jumpbox server
-    - [ ]  Install psql, Makefile, .pgpass, etc.
-    - [ ]  Sync pg-upgrade package
+    - [ ]  Install psql, nvm, .pgpass, etc.
+    - [ ]  Sync this repo with `npm run sync-to-jumpbox` and fill in `db.config.json`
     - [ ]  Test cutover script with expected failures since green does not exist
         - [ ]  Ensure SSH connectivity to PgBouncer
         - [ ]  Ensure Postgres connectivity to PgBouncer
