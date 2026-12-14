@@ -22,6 +22,7 @@ Secret and SSM parameter names in this runbook are from the previous upgrade; co
 | equivalency start (UTC) | e.g. 2026-12-10 15:00:00 (~30 minutes before green clone created) |
 | extensions upgraded | e.g. pg_trgm 1.4 --> 1.6 |
 | ReaderDatabaseSecret value | e.g. arn:aws:secretsmanager:us-east-1:123412341234:secret:MedplumProdDatabaseReaderInstance-xxxxxx |
+| readonlyDatabase.* parameters | e.g. disableConnectionConfiguration = true, ssl.require = true |
 | DB secret w/ blue |  |
 | DB secret w/ pgbouncer |  |
 | DB secret w/ green |  |
@@ -279,8 +280,15 @@ Secret and SSM parameter names in this runbook are from the previous upgrade; co
 - [ ]  Add readers to green cluster
 - [ ]  Remove usage of readers from server config
     - [ ]  Copy arn stored in value of `/medplum/prod/ReaderDatabaseSecrets` to table above
+    - [ ]  Record every `/medplum/prod/readonlyDatabase.*` parameter and its value in `readonlyDatabase.* parameters` in table above
+
+        ```bash
+        aws ssm get-parameters-by-path --path /medplum/prod/ --with-decryption \
+          --query "Parameters[?starts_with(Name, '/medplum/prod/readonlyDatabase.')].[Name,Value]" --output table
+        ```
+
     - [ ]  delete `/medplum/prod/ReaderDatabaseSecrets`
-    - [ ]  delete `/medplum/prod/readonlyDatabase.disableConnectionConfiguration` if present; otherwise, `@medplum/server` still attempts to create a reader pool, with no connection details
+    - [ ]  delete every `/medplum/prod/readonlyDatabase.*` parameter (e.g. `disableConnectionConfiguration`, `ssl.require`); otherwise, `@medplum/server` still attempts to create a reader pool, with no connection details
     - [ ]  Redeploy
 - [ ]  Add PgBouncer to server config secret, NOT using `/medplum/${name}/databaseProxyEndpoint` since we need `ssl.rejectUnauthorized = false`
     - [ ]  Update `DatabaseSecrets` secret with value from `DB secret w/ pgbouncer` in table above
@@ -344,7 +352,7 @@ Secret and SSM parameter names in this runbook are from the previous upgrade; co
 - [ ]  Add usage of GREEN readers to server config
     - [ ]  Update ReaderDatabaseSecrets with value from `reader DB secret w/ green` in table above
     - [ ]  Create `/medplum/prod/ReaderDatabaseSecrets` with value of `ReaderDatabaseSecret value` in table above
-    - [ ]  Create `/medplum/prod/readonlyDatabase.disableConnectionConfiguration` with value `true`
+    - [ ]  Recreate each parameter in `readonlyDatabase.* parameters` in table above
     - [ ]  Redeploy
 
 ## Next day
