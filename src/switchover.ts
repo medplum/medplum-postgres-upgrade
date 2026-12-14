@@ -1,4 +1,4 @@
-import { program } from 'commander';
+import { InvalidArgumentError, Option, program } from 'commander';
 import { lookup } from 'node:dns/promises';
 import { NodeSSH } from 'node-ssh';
 import type { Client } from 'pg';
@@ -29,6 +29,8 @@ type CutoverParams = {
   resourceMinimums: { Patient: number };
   equivalencyStart: string;
   allowedDirectClients: string[];
+  maxPrecheckLagBytes: number;
+  replicationWaitMs: number;
 };
 
 let ssh: NodeSSH | undefined;
@@ -44,6 +46,8 @@ export async function cutover({
   resourceMinimums,
   equivalencyStart,
   allowedDirectClients,
+  maxPrecheckLagBytes,
+  replicationWaitMs,
 }: CutoverParams): Promise<boolean> {
   ssh = new NodeSSH();
 
@@ -102,11 +106,7 @@ export async function cutover({
     greenClient,
   });
 
-  const diffBytes = await getReplicationLagForSlot(blueClient, replicationSlotName);
-  if (diffBytes > 1024) {
-    throw new Error(`Replication lag is too high: ${diffBytes} bytes`);
-  }
-  console.log(`\nReplication lag is low enough to proceed: ${diffBytes} bytes`);
+  await waitForPrecheckLag({ client: blueClient, replicationSlotName, maxLagBytes: maxPrecheckLagBytes });
 
   const precheckSequnceInfo = await synchronizeSequences({ blueClient, greenClient, isPrecheck, dryRun });
   console.log('\ngreen column largest values are lower than or equal to their blue sequence last values');
@@ -136,7 +136,7 @@ export async function cutover({
 
   const promises: Promise<any>[] = [];
   try {
-    promises.push(waitForReplication({ client: blueClient, replicationSlotName }));
+    promises.push(waitForReplication({ client: blueClient, replicationSlotName, waitMs: replicationWaitMs }));
   } catch (err) {
     console.error('Error initializing waitForReplication:', err);
     await resumeDatabase({ pgbouncerClient, dbName, dryRun });
@@ -299,29 +299,56 @@ async function synchronizeSequences({
   return sequenceInfo;
 }
 
-type WaitForReplicationLabParams = { client: Client; replicationSlotName: string };
-async function waitForReplication({ client, replicationSlotName }: WaitForReplicationLabParams): Promise<void> {
-  console.log('Waiting for replication...');
-  const MAX_DIFF_BYTES = 1;
-  let diffBytes: number;
-  let attempts = 0;
-  do {
-    attempts++;
-    diffBytes = await getReplicationLagForSlot(client, replicationSlotName);
+const PRECHECK_LAG_TIMEOUT_MS = 60_000;
 
-    if (diffBytes < MAX_DIFF_BYTES) {
-      console.log(`Replication lag converged: ${diffBytes} bytes`);
+type WaitForPrecheckLagParams = { client: Client; replicationSlotName: string; maxLagBytes: number };
+
+/**
+ * Waits for replication lag to drop to the precheck threshold. While traffic flows, lag never reaches 0: blue keeps
+ * writing WAL and green only reports its progress periodically, so this only gates on replication being healthy and
+ * close to caught up. The in-pause wait is what requires lag to reach 0.
+ * @param params - The parameters.
+ * @param params.client - Connection to blue.
+ * @param params.replicationSlotName - The logical replication slot green's subscription uses.
+ * @param params.maxLagBytes - Lag, in bytes, at or below which to proceed.
+ */
+async function waitForPrecheckLag({ client, replicationSlotName, maxLagBytes }: WaitForPrecheckLagParams): Promise<void> {
+  const start = Date.now();
+  for (;;) {
+    const diffBytes = await getReplicationLagForSlot(client, replicationSlotName);
+    if (diffBytes <= maxLagBytes) {
+      console.log(`\nReplication lag is low enough to proceed: ${diffBytes} bytes (max ${maxLagBytes})`);
+      return;
+    }
+    if (Date.now() - start >= PRECHECK_LAG_TIMEOUT_MS) {
+      throw new Error(
+        `Replication lag stayed above ${maxLagBytes} bytes for ${PRECHECK_LAG_TIMEOUT_MS / 1000} s; last: ${diffBytes} bytes`
+      );
+    }
+    console.log(`Replication lag ${diffBytes} bytes is above ${maxLagBytes}; waiting...`);
+    await sleep(1000);
+  }
+}
+
+type WaitForReplicationParams = { client: Client; replicationSlotName: string; waitMs: number };
+async function waitForReplication({ client, replicationSlotName, waitMs }: WaitForReplicationParams): Promise<void> {
+  console.log(`Waiting up to ${waitMs} ms for replication lag to reach 0...`);
+  const start = Date.now();
+  for (;;) {
+    const diffBytes = await getReplicationLagForSlot(client, replicationSlotName);
+    const elapsed = Date.now() - start;
+    if (diffBytes <= 0) {
+      console.log(`Replication lag converged in ${elapsed} ms`);
       return;
     }
 
-    console.log(`Replication lag: ${diffBytes} bytes`);
-
-    if (attempts > 40) {
-      throw new Error(`Replication lag did not converge. Last diff_bytes: ${diffBytes}`);
+    console.log(`Replication lag: ${diffBytes} bytes after ${elapsed} ms`);
+    if (elapsed >= waitMs) {
+      throw new Error(`Replication lag did not reach 0 within ${waitMs} ms. Last diff_bytes: ${diffBytes}`);
     }
 
     await sleep(50);
-  } while (diffBytes >= MAX_DIFF_BYTES);
+  }
 }
 
 const configPath = '/etc/pgbouncer/pgbouncer.ini';
@@ -624,6 +651,14 @@ function logClientStatus(): void {
     )} pgbouncer=${getStatus(pgbouncerClient)}`
   );
 }
+function parsePositiveInteger(value: string): number {
+  const parsed = Number(value);
+  if (!Number.isInteger(parsed) || parsed <= 0) {
+    throw new InvalidArgumentError('Not a positive integer.');
+  }
+  return parsed;
+}
+
 if (require.main === module) {
   program.option('--dry-run', 'Runs in Dry Run mode', true);
   program.option('--no-dry-run', 'Does NOT run in Dry Run mode');
@@ -633,12 +668,30 @@ if (require.main === module) {
     'blue client address confirmed safe to keep connecting directly to blue, e.g. a read-only integration',
     []
   );
+  program.addOption(
+    new Option(
+      '--max-precheck-lag-bytes <bytes>',
+      `replication lag at or below which the precheck proceeds; it waits up to ${PRECHECK_LAG_TIMEOUT_MS / 1000} s for lag to drop to it (see the runbook for choosing it)`
+    )
+      .argParser(parsePositiveInteger)
+      .makeOptionMandatory()
+  );
+  program.addOption(
+    new Option(
+      '--replication-wait-ms <ms>',
+      'how long to wait while traffic is paused for replication lag to reach 0 before resuming on blue (see the runbook)'
+    )
+      .argParser(parsePositiveInteger)
+      .makeOptionMandatory()
+  );
   program.parse(process.argv);
 
-  const { dryRun, equivalencyStart, allowDirectClient } = program.opts<{
+  const { dryRun, equivalencyStart, allowDirectClient, maxPrecheckLagBytes, replicationWaitMs } = program.opts<{
     dryRun: boolean;
     equivalencyStart: string;
     allowDirectClient: string[];
+    maxPrecheckLagBytes: number;
+    replicationWaitMs: number;
   }>();
   console.log(`dryRun=${dryRun}\n`);
 
@@ -673,6 +726,8 @@ if (require.main === module) {
         resourceMinimums: { Patient: 100000 },
         equivalencyStart,
         allowedDirectClients: allowDirectClient,
+        maxPrecheckLagBytes,
+        replicationWaitMs,
       })
         .catch(exit)
         .finally(() => {
