@@ -20,21 +20,23 @@ export const options = {
       preAllocatedVUs: 10,
       maxVUs: 50,
     },
-    long_txns: {
-      ...commonOpts,
-      exec: 'longTxns',
-      duration: DURATION,
-      executor: 'constant-vus',
-      vus: 5,
-
-      // executor: 'ramping-vus',
-      // startVUs: 0,
-      // stages: [
-      // { duration: '10s', target: 5 },
-      // { duration: DURATION, target: 5 },
-      // ],
-      // gracefulRampDown: '10s',
-    },
+    // Disabled: long_txns calls a $pg-sleep operation that Medplum does not provide; re-enable it only against a
+    // server that implements it, along with longTxns below.
+    // long_txns: {
+    //   ...commonOpts,
+    //   exec: 'longTxns',
+    //   duration: DURATION,
+    //   executor: 'constant-vus',
+    //   vus: 5,
+    //
+    //   // executor: 'ramping-vus',
+    //   // startVUs: 0,
+    //   // stages: [
+    //   // { duration: '10s', target: 5 },
+    //   // { duration: DURATION, target: 5 },
+    //   // ],
+    //   // gracefulRampDown: '10s',
+    // },
   },
   thresholds: {
     'http_reqs{status:200}': ['count>=0'],
@@ -85,20 +87,21 @@ export function createComm() {
   });
 }
 
-const DURATIONS = [2000 /*, 2000, 2000, 4000*/];
-export function longTxns() {
-  sleep(Math.random() * 0.5);
-  const duration = randomElement(DURATIONS);
-  const res = http.post(baseUrl + `/$pg-sleep?duration=${duration}`, '{}', {
-    headers: { Authorization: 'Bearer ' + accessToken, 'Content-Type': 'application/json' },
-    responseType: 'text',
-  });
-
-  check(res, {
-    'has 200 status': (r) => r.status === 200,
-  });
-}
-
-function randomElement(array) {
-  return array[Math.floor(Math.random() * array.length)];
-}
+// Disabled along with the long_txns scenario above.
+// const DURATIONS = [2000 /*, 2000, 2000, 4000*/];
+// export function longTxns() {
+//   sleep(Math.random() * 0.5);
+//   const duration = randomElement(DURATIONS);
+//   const res = http.post(baseUrl + `/$pg-sleep?duration=${duration}`, '{}', {
+//     headers: { Authorization: authorization, 'Content-Type': 'application/json' },
+//     responseType: 'text',
+//   });
+//
+//   check(res, {
+//     'has 200 status': (r) => r.status === 200,
+//   });
+// }
+//
+// function randomElement(array) {
+//   return array[Math.floor(Math.random() * array.length)];
+// }
