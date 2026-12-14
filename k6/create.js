@@ -1,8 +1,8 @@
 import { sleep, check } from 'k6';
 import http from 'k6/http';
+import { authorization } from './auth.js';
 
 const baseUrl = (__ENV.BASE_URL || 'http://localhost:8103') + '/fhir/R4';
-const accessToken = __ENV.ACCESS_TOKEN;
 
 export const options = {
   vus: 1,
@@ -40,7 +40,7 @@ export default function () {
   sleep(0.5);
 
   const res = http.post(baseUrl + '/Communication', communication, {
-    headers: { Authorization: 'Bearer ' + accessToken, 'Content-Type': 'application/fhir+json' },
+    headers: { Authorization: authorization, 'Content-Type': 'application/fhir+json' },
     responseType: 'text',
   });
   const result = check(res, {

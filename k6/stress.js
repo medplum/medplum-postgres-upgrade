@@ -1,8 +1,8 @@
 import { check, sleep } from 'k6';
 import http from 'k6/http';
+import { authorization } from './auth.js';
 
 const baseUrl = (__ENV.BASE_URL || 'http://localhost:8103') + '/fhir/R4';
-const accessToken = __ENV.ACCESS_TOKEN;
 const DURATION = __ENV.DURATION || '30m';
 
 const commonOpts = {};
@@ -52,7 +52,7 @@ export function createPatient() {
   sleep(Math.random() * 0.25);
 
   const res = http.post(baseUrl + '/Patient', patient, {
-    headers: { Authorization: 'Bearer ' + accessToken, 'Content-Type': 'application/fhir+json' },
+    headers: { Authorization: authorization, 'Content-Type': 'application/fhir+json' },
     responseType: 'text',
   });
 
@@ -82,7 +82,7 @@ export function createComm() {
   sleep(Math.random() * 0.25);
 
   const res = http.post(baseUrl + '/Communication', communication, {
-    headers: { Authorization: 'Bearer ' + accessToken, 'Content-Type': 'application/fhir+json' },
+    headers: { Authorization: authorization, 'Content-Type': 'application/fhir+json' },
     responseType: 'text',
   });
 
