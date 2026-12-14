@@ -1,4 +1,5 @@
 import { program } from 'commander';
+import { lookup } from 'node:dns/promises';
 import { NodeSSH } from 'node-ssh';
 import type { Client } from 'pg';
 import format from 'pg-format';
@@ -27,6 +28,7 @@ type CutoverParams = {
   dryRun: boolean;
   resourceMinimums: { Patient: number };
   equivalencyStart: string;
+  allowedDirectClients: string[];
 };
 
 let ssh: NodeSSH | undefined;
@@ -41,6 +43,7 @@ export async function cutover({
   dryRun,
   resourceMinimums,
   equivalencyStart,
+  allowedDirectClients,
 }: CutoverParams): Promise<boolean> {
   ssh = new NodeSSH();
 
@@ -76,6 +79,7 @@ export async function cutover({
   }
 
   await checkServerVersions({ blueClient, greenClient, proxyClient, proxying: 'blue' });
+  await checkBlueClients({ blueClient, allowedDirectClients });
 
   console.log();
   for (const [label, client] of [
@@ -126,6 +130,7 @@ export async function cutover({
   console.log('\nBeginning cutover...\n');
 
   await checkServerVersions({ blueClient, greenClient, proxyClient, proxying: 'blue' });
+  await checkBlueClients({ blueClient, allowedDirectClients });
 
   await pauseDatabase({ pgbouncerClient, dbName, dryRun });
 
@@ -324,6 +329,124 @@ const PgBouncerConfigPaths = {
   green: '/etc/pgbouncer/green.pgbouncer.ini',
   blue: '/etc/pgbouncer/blue.pgbouncer.ini',
 };
+const TargetHosts = {
+  green: GreenConnection.host,
+  blue: BlueConnection.host,
+};
+
+type PgBouncerIni = { databases: Map<string, string>; settings: string[] };
+
+/**
+ * Splits a PgBouncer config into its [databases] entries and every other meaningful line: section headers, settings,
+ * and %include lines. Comments, blank lines, and whitespace around `=` are ignored.
+ * @param text - The config file contents.
+ * @returns The database entries by name, and the remaining lines sorted for order-insensitive comparison.
+ */
+function parsePgBouncerIni(text: string): PgBouncerIni {
+  const databases = new Map<string, string>();
+  const settings: string[] = [];
+  let section = '';
+  for (const raw of text.split('\n')) {
+    const line = raw.trim();
+    if (!line || line.startsWith('#') || line.startsWith(';')) {
+      continue;
+    }
+    const header = /^\[(.+)\]$/.exec(line);
+    if (header) {
+      section = header[1].trim().toLowerCase();
+      if (section !== 'databases') {
+        settings.push(`[${section}]`);
+      }
+    } else if (section === 'databases' && !line.startsWith('%include')) {
+      const eq = line.indexOf('=');
+      databases.set(line.slice(0, eq).trim(), line.slice(eq + 1).trim());
+    } else {
+      settings.push(line.replace(/\s*=\s*/, ' = '));
+    }
+  }
+  return { databases, settings: settings.sort() };
+}
+
+async function readRemoteFile(ssh: NodeSSH, path: string): Promise<string> {
+  const { stdout, stderr, code } = await ssh.execCommand(`sudo cat ${path}`);
+  if (code !== 0) {
+    throw new Error(`Error reading ${path} on PgBouncer: ${stderr}`);
+  }
+  return stdout;
+}
+
+/**
+ * Verifies the config the cutover will switch to can replace the current one. PgBouncer rejects a reload whose config
+ * lacks the [pgbouncer] section, logging an error but keeping the old config, so the switch would silently not happen;
+ * any other difference outside [databases] would change PgBouncer's behavior mid-cutover.
+ * @param ssh - SSH connection to the PgBouncer server.
+ * @param newTarget - The database the new config should route `medplum` to.
+ */
+async function checkNewPgBouncerConfig(ssh: NodeSSH, newTarget: 'green' | 'blue'): Promise<void> {
+  const newConfigPath = PgBouncerConfigPaths[newTarget];
+  const [currentText, newText] = await Promise.all([readRemoteFile(ssh, configPath), readRemoteFile(ssh, newConfigPath)]);
+  console.log(`New PgBouncer config ${newConfigPath}:\n${newText}`);
+
+  const current = parsePgBouncerIni(currentText);
+  const next = parsePgBouncerIni(newText);
+  const onlyCurrent = current.settings.filter((s) => !next.settings.includes(s));
+  const onlyNext = next.settings.filter((s) => !current.settings.includes(s));
+  if (onlyCurrent.length || onlyNext.length) {
+    throw new Error(
+      `${newConfigPath} must match ${configPath} outside [databases]` +
+        (onlyCurrent.length ? `\n  only in ${configPath}:\n    ${onlyCurrent.join('\n    ')}` : '') +
+        (onlyNext.length ? `\n  only in ${newConfigPath}:\n    ${onlyNext.join('\n    ')}` : '')
+    );
+  }
+
+  const medplumHost = /(?:^|\s)host=(\S+)/.exec(next.databases.get('medplum') ?? '')?.[1];
+  if (medplumHost !== TargetHosts[newTarget]) {
+    throw new Error(
+      `${newConfigPath} must route medplum to ${newTarget} (${TargetHosts[newTarget]}), but its host is ${medplumHost}`
+    );
+  }
+  console.log(`${newConfigPath} matches ${configPath} outside [databases] and routes medplum to ${newTarget}`);
+}
+
+type CheckBlueClientsParams = { blueClient: Client; allowedDirectClients: string[] };
+
+/**
+ * Verifies every client connected to blue goes through PgBouncer, apart from the jumpbox, replication, and addresses
+ * explicitly allowed. A client connected directly to blue would keep using blue after the cutover, and anything it
+ * writes there would never reach green.
+ * @param params - The parameters.
+ * @param params.blueClient - Connection to blue.
+ * @param params.allowedDirectClients - Addresses confirmed safe to leave connected directly to blue.
+ */
+async function checkBlueClients({ blueClient, allowedDirectClients }: CheckBlueClientsParams): Promise<void> {
+  const pgbouncerAddresses = (await lookup(PgbouncerConnection.host, { all: true })).map((a) => a.address);
+  const jumpbox = (await blueClient.query<{ addr: string }>('SELECT host(inet_client_addr()) AS addr')).rows[0].addr;
+  const allowed = new Set([...pgbouncerAddresses, jumpbox, ...allowedDirectClients]);
+
+  // walsenders (green's subscription) are not client backends; null addresses are local RDS processes
+  const clients = await blueClient.query<{
+    client_addr: string;
+    usename: string;
+    application_name: string;
+    connections: number;
+  }>(
+    `SELECT host(client_addr) AS client_addr, usename, application_name, count(*)::int AS connections
+     FROM pg_stat_activity
+     WHERE backend_type = 'client backend' AND client_addr IS NOT NULL AND usename <> 'rdsadmin'
+     GROUP BY 1, 2, 3
+     ORDER BY 1, 2, 3`
+  );
+  const direct = clients.rows.filter((row) => !allowed.has(row.client_addr));
+  if (direct.length) {
+    console.table(direct);
+    throw new Error(
+      `Blue has client connections that bypass PgBouncer (${pgbouncerAddresses.join(', ')}) and the jumpbox (${jumpbox}). ` +
+        'They would keep using blue after the cutover. Move them to PgBouncer, or pass --allow-direct-client <address> ' +
+        'for each one confirmed safe to leave on blue.'
+    );
+  }
+  console.log(`\nBlue's client connections all come from PgBouncer, the jumpbox, or allowed addresses`);
+}
 
 type UpdatePgbouncerParams = {
   ssh: NodeSSH;
@@ -355,14 +478,7 @@ async function updatePgBouncerConfigAndReload({
   }
 
   if (isPrecheck) {
-    const { stdout, stderr, code } = await ssh.execCommand('sudo cat ' + newConfigPath);
-    if (stdout) {
-      console.log('Show new PgBouncer config stdout:\n', stdout);
-    }
-    if (code !== 0) {
-      console.log('Show new PgBouncer config stderr:', stderr);
-      throw new Error('Error reading new PgBouncer config: ' + stderr);
-    }
+    await checkNewPgBouncerConfig(ssh, newTarget);
   }
 
   if (isPrecheck) {
@@ -399,6 +515,23 @@ async function updatePgBouncerConfigAndReload({
       console.log('\nPgBouncer reload stderr:\n', stderr);
       throw new Error('PgBouncer reload returned non-zero exit code: ' + code);
     }
+
+    // `service pgbouncer reload` succeeds even when PgBouncer rejects the new config, so confirm the switch happened
+    let routed = await getMedplumDatabase({ pgbouncerClient, disableLogging: true });
+    for (let attempt = 0; attempt < 20 && routed.host !== TargetHosts[newTarget]; attempt++) {
+      await sleep(50);
+      routed = await getMedplumDatabase({ pgbouncerClient, disableLogging: true });
+    }
+    if (routed.host !== TargetHosts[newTarget]) {
+      // PgBouncer kept its old config in memory; point the symlink back so a restart doesn't load the rejected file
+      const oldConfigPath = PgBouncerConfigPaths[newTarget === 'green' ? 'blue' : 'green'];
+      await ssh.execCommand(`sudo ln -sf ${oldConfigPath} ${configPath}`);
+      throw new Error(
+        `PgBouncer still routes medplum to ${routed.host} after reloading; it likely rejected ${newConfigPath} ` +
+          `(check /var/log/postgresql/pgbouncer.log). Pointed ${configPath} back to ${oldConfigPath}.`
+      );
+    }
+    console.log(`PgBouncer now routes medplum to ${newTarget}: ${routed.host}`);
   }
 }
 
@@ -495,9 +628,18 @@ if (require.main === module) {
   program.option('--dry-run', 'Runs in Dry Run mode', true);
   program.option('--no-dry-run', 'Does NOT run in Dry Run mode');
   program.addOption(equivalencyStartOption);
+  program.option(
+    '--allow-direct-client <address...>',
+    'blue client address confirmed safe to keep connecting directly to blue, e.g. a read-only integration',
+    []
+  );
   program.parse(process.argv);
 
-  const { dryRun, equivalencyStart } = program.opts<{ dryRun: boolean; equivalencyStart: string }>();
+  const { dryRun, equivalencyStart, allowDirectClient } = program.opts<{
+    dryRun: boolean;
+    equivalencyStart: string;
+    allowDirectClient: string[];
+  }>();
   console.log(`dryRun=${dryRun}\n`);
 
   console.log('Connecting postgres clients...');
@@ -530,6 +672,7 @@ if (require.main === module) {
         dryRun: dryRun ?? true,
         resourceMinimums: { Patient: 100000 },
         equivalencyStart,
+        allowedDirectClients: allowDirectClient,
       })
         .catch(exit)
         .finally(() => {

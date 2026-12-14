@@ -300,11 +300,13 @@ Secret and SSM parameter names in this runbook are from the previous upgrade; co
 - [ ]  Run `npm run dashboard` (or `npm run dashboard:opentui`, which runs under Bun) in a separate tmux pane
 - [ ]  Run `npx tsx src/switchover.ts --dry-run --equivalency-start '<equivalency start>'`
     - [ ]  Review output
+    - [ ]  If the precheck lists blue client connections that bypass PgBouncer, move writers to PgBouncer before continuing; anything they write to blue after cutover never reaches green. A read-only client you will repoint to green after cutover (e.g. ClickHouse's `postgresql()` from EKS) can be allowed with `--allow-direct-client <address>` on both switchover runs
 - [ ]  Start k6 run 3 (`cutover`): `cd k6 && make constant RUN=cutover`
 - [ ]  Wait for no elevated load, batch jobs, etc. before continuing
 - [ ]  Run `npx tsx src/switchover.ts --no-dry-run --equivalency-start '<equivalency start>'`
     - [ ]  Review output
 - [ ]  Ensure server working as expected
+- [ ]  Repoint every client allowed with `--allow-direct-client` (e.g. ClickHouse's `postgresql()` from EKS) to green; until then it reads blue's data as of cutover
 - [ ]  Review Cloudwatch logs for 500s
 - [ ]  After k6 run 3 finishes, verify every Communication from all three runs is on green; blue lacks the ones written after cutover, so check green only
 
