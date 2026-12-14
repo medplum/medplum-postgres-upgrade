@@ -10,7 +10,8 @@
     "lint": "eslint src",
     "test": "npx tsx src/test.ts",
     "switchover": "npx tsx src/switchover.ts",
-    "sync-to-jumpbox": "scripts/sync-to-jumpbox.sh"
+    "sync-to-jumpbox": "scripts/sync-to-jumpbox.sh",
+    "verify-k6": "npx tsx src/verify-k6.ts"
   },
   "prettier": {
     "printWidth": 120,
