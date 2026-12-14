@@ -2,15 +2,16 @@ import { bold, createCliRenderer, TextTableRenderable } from '@opentui/core';
 import type { CliRenderer, TextChunk, TextTableContent } from '@opentui/core';
 import { createRoot, extend, useKeyboard, useRenderer } from '@opentui/react';
 import type { BoxProps } from '@opentui/react';
-import type { Client, QueryResult, QueryResultRow } from 'pg';
+import type { Client, QueryResultRow } from 'pg';
 import { useCallback, useEffect, useState } from 'react';
 import type { ReactNode } from 'react';
+import type { ConnectionSummaryRow } from '../db';
 import {
   BlueConnection,
   connect,
-  ConnectionColumns,
+  ConnectionSummaryColumns,
   disconnectAll,
-  getConnections,
+  getConnectionSummary,
   getPgBouncerDatabases,
   getPgBouncerPools,
   getReplicationLag,
@@ -31,8 +32,50 @@ extend({ 'text-table': TextTableRenderable });
 
 const MAX_ERRORS = 6;
 
-type Query = (client: Client) => Promise<QueryResult<QueryResultRow>>;
+type Query = (client: Client) => Promise<QueryResultRow[]>;
 type ErrorHandler = (source: string, err: unknown) => void;
+
+/**
+ * Formats an age compactly: 42s, 4m05s, 2h07m, 3d04h.
+ * @param seconds - Age in seconds; null renders as blank.
+ * @returns The formatted age.
+ */
+function formatAge(seconds: number | null): string {
+  if (seconds === null) {
+    return '';
+  }
+  // now() is this statement's start, so activity that began after it yields a small negative age
+  const s = Math.max(0, seconds);
+  const pad = (n: number): string => String(n).padStart(2, '0');
+  if (s < 60) {
+    return `${s}s`;
+  }
+  if (s < 3600) {
+    return `${Math.floor(s / 60)}m${pad(s % 60)}s`;
+  }
+  if (s < 86400) {
+    return `${Math.floor(s / 3600)}h${pad(Math.floor(s / 60) % 60)}m`;
+  }
+  return `${Math.floor(s / 86400)}d${pad(Math.floor(s / 3600) % 24)}h`;
+}
+
+// Module-level so their identities are stable across renders (usePolledTable depends on them).
+const queryConnections: Query = async (client) =>
+  (await getConnectionSummary(client)).rows.map((row: ConnectionSummaryRow) => ({
+    pid: row.pid,
+    usename: row.usename,
+    app: row.app,
+    state: row.state,
+    conn: formatAge(row.conn_secs),
+    xact: formatAge(row.xact_secs),
+    query_age: formatAge(row.query_secs),
+    state_age: formatAge(row.state_secs),
+    wait: row.wait,
+    query: row.query,
+  }));
+const queryReplicationLag: Query = async (client) => (await getReplicationLag(client)).rows;
+const queryPgBouncerDatabases: Query = async (client) => (await getPgBouncerDatabases(client)).rows;
+const queryPgBouncerPools: Query = async (client) => (await getPgBouncerPools(client)).rows;
 
 function toTableContent(columns: readonly string[], rows: QueryResultRow[]): TextTableContent {
   return [
@@ -70,9 +113,9 @@ function usePolledTable(
     let timer: NodeJS.Timeout | undefined;
     const poll = async (): Promise<void> => {
       try {
-        const result = await query(client);
+        const rows = await query(client);
         if (!stopped) {
-          setContent(toTableContent(columns, result.rows));
+          setContent(toTableContent(columns, rows));
         }
       } catch (err) {
         if (!stopped) {
@@ -156,8 +199,8 @@ function App({ blue, green, pgbouncer }: AppProps): ReactNode {
         <TablePanel
           title="Blue connections"
           client={blue}
-          columns={ConnectionColumns}
-          query={getConnections}
+          columns={ConnectionSummaryColumns}
+          query={queryConnections}
           intervalMs={1500}
           onError={onError}
           style={connectionPanelStyle}
@@ -165,8 +208,8 @@ function App({ blue, green, pgbouncer }: AppProps): ReactNode {
         <TablePanel
           title="Green connections"
           client={green}
-          columns={ConnectionColumns}
-          query={getConnections}
+          columns={ConnectionSummaryColumns}
+          query={queryConnections}
           intervalMs={1500}
           onError={onError}
           style={connectionPanelStyle}
@@ -176,7 +219,7 @@ function App({ blue, green, pgbouncer }: AppProps): ReactNode {
         title="Replication lag"
         client={blue}
         columns={ReplicationLagColumns}
-        query={getReplicationLag}
+        query={queryReplicationLag}
         intervalMs={1300}
         onError={onError}
         style={fixedPanelStyle}
@@ -185,7 +228,7 @@ function App({ blue, green, pgbouncer }: AppProps): ReactNode {
         title="PgBouncer databases"
         client={pgbouncer}
         columns={PgBouncerDatabasesColumns}
-        query={getPgBouncerDatabases}
+        query={queryPgBouncerDatabases}
         intervalMs={1100}
         onError={onError}
         style={fixedPanelStyle}
@@ -194,7 +237,7 @@ function App({ blue, green, pgbouncer }: AppProps): ReactNode {
         title="PgBouncer pools"
         client={pgbouncer}
         columns={PgBouncerPoolsColumns}
-        query={getPgBouncerPools}
+        query={queryPgBouncerPools}
         intervalMs={1100}
         onError={onError}
         style={fixedPanelStyle}

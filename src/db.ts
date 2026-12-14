@@ -265,6 +265,54 @@ export async function getConnections(client: Client): Promise<QueryResult<Connec
   ORDER BY datname, state, usename, current_timestamp - state_change`);
 }
 
+export const ConnectionSummaryColumns = [
+  'pid',
+  'user',
+  'app',
+  'state',
+  'conn',
+  'xact',
+  'query age',
+  'in state',
+  'wait',
+  'query',
+] as const;
+
+/** Like ConnectionRow, but with ages in whole seconds instead of timestamps and the wait event in one column. */
+export type ConnectionSummaryRow = {
+  pid: number;
+  usename: string;
+  app: string;
+  state: string;
+  conn_secs: number;
+  /** null when the backend is not in a transaction. */
+  xact_secs: number | null;
+  query_secs: number | null;
+  state_secs: number | null;
+  /** `wait_event_type:wait_event`, or '' when not waiting. */
+  wait: string;
+  query: string;
+};
+export async function getConnectionSummary(client: Client): Promise<QueryResult<ConnectionSummaryRow>> {
+  return client.query<ConnectionSummaryRow>(`SELECT pid, usename, left(application_name, 15) AS app,
+  CASE state
+    WHEN 'idle in transaction' THEN 'idle tx'
+    WHEN 'idle in transaction (aborted)' THEN 'idle tx aborted'
+    ELSE state
+  END AS state,
+  extract(epoch FROM now() - backend_start)::int AS conn_secs,
+  extract(epoch FROM now() - xact_start)::int AS xact_secs,
+  extract(epoch FROM now() - query_start)::int AS query_secs,
+  extract(epoch FROM now() - state_change)::int AS state_secs,
+  concat_ws(':', wait_event_type, wait_event) AS wait,
+  left(regexp_replace(query, E'[\\n\\r]+', ' ', 'g'), 40) AS query
+  FROM pg_stat_activity
+  WHERE pid <> pg_backend_pid()
+  AND datname = 'medplum'
+  AND application_name <> 'my_subscription'
+  ORDER BY state, usename, now() - state_change`);
+}
+
 export const ReplicationLagColumns = ['slot_name', 'active', 'pid', 'diff_size', 'diff_bytes'];
 
 export type ReplicationLagRow = {
