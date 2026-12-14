@@ -151,14 +151,16 @@ Secret and SSM parameter names in this runbook are from the previous upgrade; co
     - [ ]  Use correct VPC
     - [ ]  Match AZs and Subnets from previous subnets group
     - [ ]  Copy subnet group name in table above
-- [ ]  Create Security Group named like `Medplum<Name>-BackEndDatabaseCluterPG18SecurityGroup`, or skip this and choose blue's database security group when cloning
-    - [ ]  Same inbound rules as the database security group; see [Security groups](#security-groups) below
+- [ ]  Create Security Group named like `Medplum<Name>-BackEndDatabaseCluterPG18SecurityGroup` for green; see [Security groups](#security-groups) below
+    - [ ]  Inbound TCP 5432 from every source the database security group allows (`MedplumSecurityGroup`, jumpbox, PgBouncer, and other existing clients such as EKS)
+    - [ ]  Keep the default allow-all outbound rule; green connects out to blue for the subscription
+    - [ ]  On the database security group (blue's), add inbound TCP 5432 from this security group
     - [ ]  Use correct VPC
     - [ ]  Copy security group ID in table above
 - [ ]  Create green cluster via Actions -> Create clone
     - [ ]  DB Instance Identifier `medplum<stackname>-backenddatabase-pg18`
     - [ ]  Choose subnet group created above
-    - [ ]  Choose security group created above, or blue's database security group
+    - [ ]  Choose security group created above
     - [ ]  Specify Initial database name as `medplum`
     - [ ]  Log exports > check PostgreSQL log
     - [ ]  Enable deletion protection
@@ -394,18 +396,26 @@ selecting security groups, or the form rejects them.
 | Jumpbox | jumpbox | outbound | all | `0.0.0.0/0` | psql, SSH, and apt from the jumpbox | default |
 | PgBouncer, e.g. `Medplum<Name>-PgBouncer` | PgBouncer | inbound | TCP 22 | jumpbox SG | switchover script SSHes in to swap the config and reload | add (new SG) |
 | PgBouncer | PgBouncer | outbound | all | `0.0.0.0/0` | PgBouncer to blue and green; apt through the NAT gateway | default; required |
-| Database, the SG on blue | blue, PgBouncer, and optionally green | inbound | TCP 5432 | `MedplumSecurityGroup` | Medplum servers to PgBouncer, and to green after cutover | existing |
-| Database | blue, PgBouncer, and optionally green | inbound | TCP 5432 | jumpbox SG | psql, switchover script, and dashboard to blue, green, and PgBouncer | add if missing |
-| Database | blue, PgBouncer, and optionally green | inbound | TCP 5432 | PgBouncer SG | PgBouncer to blue and green | add |
-| Database | blue, PgBouncer, and optionally green | inbound | TCP 5432 | other existing database clients | keep whatever else already connects to blue | existing |
+| Database, the SG on blue | blue and PgBouncer | inbound | TCP 5432 | `MedplumSecurityGroup` | Medplum servers to PgBouncer | existing |
+| Database | blue and PgBouncer | inbound | TCP 5432 | jumpbox SG | psql, switchover script, and dashboard to blue and PgBouncer | add if missing |
+| Database | blue and PgBouncer | inbound | TCP 5432 | PgBouncer SG | PgBouncer to blue | add |
+| Database | blue and PgBouncer | inbound | TCP 5432 | green SG | green's subscription connects to blue | add |
+| Database | blue and PgBouncer | inbound | TCP 5432 | other existing database clients, e.g. EKS | keep whatever else already connects to blue | existing |
+| Green, e.g. `Medplum<Name>-BackEndDatabaseClusterPG18SecurityGroup` | green | inbound | TCP 5432 | `MedplumSecurityGroup` | Medplum servers to green after cutover | add (new SG) |
+| Green | green | inbound | TCP 5432 | jumpbox SG | psql, switchover script, and dashboard to green | add (new SG) |
+| Green | green | inbound | TCP 5432 | PgBouncer SG | PgBouncer to green | add (new SG) |
+| Green | green | inbound | TCP 5432 | other existing database clients, e.g. EKS | clients repointed to green after cutover | add (new SG) |
+| Green | green | outbound | all | `0.0.0.0/0` | green's subscription connects to blue | default; required |
 
 - A security group does not let its members reach each other unless one of its rules names the group itself as the source;
   only a VPC's default security group has that rule built in. Attaching the database security group to PgBouncer gives
   PgBouncer that group's inbound rules, but PgBouncer can only reach blue because of the rule allowing the PgBouncer security group.
 - An instance's allowed traffic is the union of its security groups' rules. The database security group may have no outbound
   rules, so the PgBouncer security group must keep its default allow-all outbound rule.
-- Green needs the database security group's inbound rules: attach the database security group to green when cloning,
-  or add the same rules to green's own security group.
+- Use a new security group for green rather than reusing the database security group. A new security group starts with an
+  allow-all outbound rule, which green's subscription needs to connect to blue; the database security group may have none.
+  Reusing it on green requires adding an outbound rule to it and an inbound rule naming itself as the source. Without
+  either, `CREATE SUBSCRIPTION` cannot reach blue and fails after its `connect_timeout`.
 
 ### Helpful debugging queries
 
