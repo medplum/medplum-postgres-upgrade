@@ -202,13 +202,16 @@ Secret and SSM parameter names in this runbook are from the previous upgrade; co
     
 - [ ]  On green, create subscription. transaction and SET LOCALs to prevent password being logged.
   `streaming = off` pins the behavior proven in the previous upgrade; PG18 changed the default to `parallel`.
+  `sslmode=require` refuses an unencrypted connection to blue, and `connect_timeout=5` makes an unreachable blue fail within
+  5 seconds instead of hanging (e.g. when security groups block green → blue). Both also apply to the apply worker's later
+  reconnects. URL-encode special characters in the password.
     
     ```sql
     BEGIN;
     SET LOCAL log_statement='none';
     SET LOCAL log_min_duration_statement=-1;
     CREATE SUBSCRIPTION my_subscription 
-    CONNECTION 'postgres://admin_user_name:admin_user_password@blue-host/database' PUBLICATION my_publication 
+    CONNECTION 'postgres://admin_user_name:admin_user_password@blue-host/database?sslmode=require&connect_timeout=5' PUBLICATION my_publication 
     WITH (copy_data = false, create_slot = false, enabled = false, connect = true, slot_name = 'my_replication_slot', streaming = off);
     COMMIT;
     ```
