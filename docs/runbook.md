@@ -233,6 +233,18 @@ Secret and SSM parameter names in this runbook are from the previous upgrade; co
     ALTER SUBSCRIPTION my_subscription ENABLE;
     ```
     
+- [ ]  Verify replication is running
+
+    ```sql
+    -- on green: a non-null pid means the apply worker is running
+    SELECT subname, pid, received_lsn, last_msg_receipt_time FROM pg_stat_subscription;
+
+    -- on blue: active should be true
+    SELECT slot_name, active, active_pid FROM pg_replication_slots WHERE slot_name = 'my_replication_slot';
+    ```
+
+    - Duplicate key errors in green's PostgreSQL log mean the replication origin was advanced to too early an LSN; stop and investigate before continuing
+
 - [ ]  On the jumpbox, start k6 run 2 (`replication`) and let it finish
 
     ```bash
