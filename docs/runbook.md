@@ -20,6 +20,8 @@ Secret and SSM parameter names in this runbook are from the previous upgrade; co
 | blue create replication slot output | e.g. (my_replication_slot,0/F0407060)  |
 | green initial LSN | e.g. 0/F09A41E0 |
 | equivalency start (UTC) | e.g. 2026-12-10 15:00:00 (~30 minutes before green clone created) |
+| max precheck lag bytes | e.g. 1048576; see "Choose the switchover's replication lag thresholds" |
+| replication wait ms | e.g. 2000; see "Choose the switchover's replication lag thresholds" |
 | extensions upgraded | e.g. pg_trgm 1.4 --> 1.6 |
 | ReaderDatabaseSecret value | e.g. arn:aws:secretsmanager:us-east-1:123412341234:secret:MedplumProdDatabaseReaderInstance-xxxxxx |
 | readonlyDatabase.* parameters | e.g. disableConnectionConfiguration = true, ssl.require = true |
@@ -261,7 +263,7 @@ Secret and SSM parameter names in this runbook are from the previous upgrade; co
     confirmed_flush_lsn) AS diff_bytes FROM pg_replication_slots WHERE slot_type = 'logical';
     ```
     
-    - [ ]  Wait for `diff_size` and `diff_bytes` reach 0, replication has caught up.
+    - [ ]  Wait for `diff_bytes` to drop to a steady low value; replication has caught up. While traffic flows it rarely reads exactly 0: blue keeps writing WAL, and green only reports its progress every few seconds.
 - [ ]  After k6 run 2 finishes and replication has caught up, verify no Communication from runs 1 and 2 is missing or duplicated on blue or green
 
     ```bash
@@ -269,6 +271,17 @@ Secret and SSM parameter names in this runbook are from the previous upgrade; co
     ```
 
     - Any value MISSING on green means data was lost between blue and green; do not cut over until it is explained
+- [ ]  Choose the switchover's replication lag thresholds, ideally at the same time of day as the planned cutover, and write them in the table above
+    - [ ]  Measure blue's WAL rate
+
+        ```sql
+        SELECT pg_current_wal_lsn();   -- note the value, wait 60 seconds
+        SELECT pg_wal_lsn_diff(pg_current_wal_lsn(), '<noted lsn>') / 60 AS wal_bytes_per_sec;
+        ```
+
+    - [ ]  Watch replication lag (the dashboard, or the monitoring query above) for a few minutes and note the largest steady value
+    - [ ]  `--max-precheck-lag-bytes`: 2× the largest steady lag, or `wal_bytes_per_sec` × 20, whichever is larger, and at least 1048576 (1 MB). The precheck waits up to 60 seconds for lag to drop to it; it only gates on replication being healthy and close to caught up
+    - [ ]  `--replication-wait-ms`: how long the paused switchover waits for lag to reach 0 before resuming on blue. Start at 2000; the dry run and staging cutover print `Replication lag converged in N ms`, so use at least 3× the largest N seen. Client requests queue at PgBouncer for the whole pause, so stay at or below about 5000
 - [ ]  On green, analyze the database after replication has caught up. (staging took 20 minutes)
     - PG18 upgrades retain most optimizer statistics, but not extended statistics (`CREATE STATISTICS`), and the retained statistics predate everything replicated since the clone; run it anyway.
     - Treat errors as a cutover blocker: since PG17, ANALYZE runs index-expression functions with `search_path = pg_catalog, pg_temp`, so functions referencing unqualified `public` objects fail here.
@@ -312,12 +325,12 @@ Secret and SSM parameter names in this runbook are from the previous upgrade; co
 
 - [ ]  Query CloudWatch logs for 500s
 - [ ]  Run `npm run dashboard` (or `npm run dashboard:opentui`, which runs under Bun) in a separate tmux pane
-- [ ]  Run `npx tsx src/switchover.ts --dry-run --equivalency-start '<equivalency start>'`
+- [ ]  Run `npx tsx src/switchover.ts --dry-run --equivalency-start '<equivalency start>' --max-precheck-lag-bytes <max precheck lag bytes> --replication-wait-ms <replication wait ms>`
     - [ ]  Review output
     - [ ]  If the precheck lists blue client connections that bypass PgBouncer, move writers to PgBouncer before continuing; anything they write to blue after cutover never reaches green. A read-only client you will repoint to green after cutover (e.g. ClickHouse's `postgresql()` from EKS) can be allowed with `--allow-direct-client <address>` on both switchover runs
 - [ ]  Start k6 run 3 (`cutover`): `cd k6 && make constant RUN=cutover`
 - [ ]  Wait for no elevated load, batch jobs, etc. before continuing
-- [ ]  Run `npx tsx src/switchover.ts --no-dry-run --equivalency-start '<equivalency start>'`
+- [ ]  Run `npx tsx src/switchover.ts --no-dry-run --equivalency-start '<equivalency start>' --max-precheck-lag-bytes <max precheck lag bytes> --replication-wait-ms <replication wait ms>`
     - [ ]  Review output
 - [ ]  Ensure server working as expected
 - [ ]  Repoint every client allowed with `--allow-direct-client` (e.g. ClickHouse's `postgresql()` from EKS) to green; until then it reads blue's data as of cutover

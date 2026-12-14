@@ -136,5 +136,7 @@ make psql-green
 make psql-proxy
 make psql-pgbouncer
 
-npm run switchover -- --equivalency-start "$(node -e 'console.log(new Date(Date.now() - 3600e3).toISOString())')"
+# --max-precheck-lag-bytes and --replication-wait-ms are required; see the runbook for choosing production values
+npm run switchover -- --equivalency-start "$(node -e 'console.log(new Date(Date.now() - 3600e3).toISOString())')" \
+  --max-precheck-lag-bytes 1048576 --replication-wait-ms 2000
 ```
