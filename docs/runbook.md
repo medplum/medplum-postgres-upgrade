@@ -261,7 +261,7 @@ Secret and SSM parameter names in this runbook are from the previous upgrade; co
 ## Cutover during maintenance window
 
 - [ ]  Query CloudWatch logs for 500s
-- [ ]  Run `npm run dashboard` in a separate tmux pane
+- [ ]  Run `npm run dashboard` (or `npm run dashboard:opentui`, which runs under Bun) in a separate tmux pane
 - [ ]  Run `npx tsx src/switchover.ts --dry-run --equivalency-start '<equivalency start>'`
     - [ ]  Review output
 - [ ]  Start k6 constant.js script
