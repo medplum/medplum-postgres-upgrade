@@ -6,6 +6,15 @@ import { authorization } from './auth.js';
 const baseUrl = (__ENV.BASE_URL || 'http://localhost:8103') + '/fhir/R4';
 const DURATION = __ENV.DURATION || '30m';
 
+// Each run gets its own identifier system; each Communication's identifier value is its sequence number in the run.
+// The value and system are also attached to each request's metrics as metadata, so the CSV output records which values
+// the server acknowledged; `npm run verify-k6` compares that with blue and green.
+const RUN_ID = __ENV.RUN_ID;
+if (!RUN_ID) {
+  throw new Error('RUN_ID is required; use `make constant RUN=<label>`');
+}
+const IDENTIFIER_SYSTEM = `pg-upgrade-${RUN_ID}`;
+
 const commonOpts = {};
 
 export const options = {
@@ -54,7 +63,7 @@ const communication = {
   resourceType: 'Communication',
   status: 'completed',
 
-  identifier: [{ system: 'http://constant.com' }],
+  identifier: [{ system: IDENTIFIER_SYSTEM }],
   category: [
     {
       coding: [{ system: 'http://example.com/commcat', code: 'sms' }],
@@ -71,15 +80,20 @@ const communication = {
 export function createComm() {
   sleep(Math.random() * 0.25);
 
-  const value = exec.instance.iterationsCompleted.toString();
+  // Unique and sequential across the whole run; iterations that never start (k6 dropped_iterations) leave gaps
+  const value = exec.scenario.iterationInTest.toString();
   communication.identifier[0].value = value;
+  exec.vu.metrics.metadata.ident_system = IDENTIFIER_SYSTEM;
+  exec.vu.metrics.metadata.ident = value;
   const res = http.post(baseUrl + '/Communication', JSON.stringify(communication), {
     headers: { Authorization: authorization, 'Content-Type': 'application/fhir+json' },
     responseType: 'text',
   });
+  delete exec.vu.metrics.metadata.ident;
+  delete exec.vu.metrics.metadata.ident_system;
 
   if (res.status !== 201) {
-    console.error(res.body);
+    console.error(`identifier ${value}: ${res.status} ${res.body}`);
   }
 
   check(res, {

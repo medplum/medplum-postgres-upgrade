@@ -122,6 +122,18 @@ Secret and SSM parameter names in this runbook are from the previous upgrade; co
     SELECT count(*) FROM pg_largeobject_metadata;
     ```
 
+- [ ]  On the jumpbox, start k6 run 1 (`slot`) a few minutes before creating the publication and replication slot; keep it running until the green clone has been created, since it checks the slot, clone, and replication origin LSN steps
+
+    ```bash
+    cd k6
+    export BASE_URL=https://<medplum-api-host> CLIENT_ID=<client-application-id>
+    read -rsp 'Client secret: ' CLIENT_SECRET; echo; export CLIENT_SECRET   # keeps the secret out of shell history
+    DURATION=1h make constant RUN=slot   # Ctrl-C stops it early; the CSV is still written
+    ```
+
+    - Each run writes Communications with its own identifier system (`pg-upgrade-<run>-<timestamp>`) and sequential values, and records which values got a 201 in `k6/constant-<run>-<timestamp>.csv`
+    - k6 authenticates with HTTP Basic auth using a ClientApplication's ID and secret; the ClientApplication must be able to create Communications in the target project
+
 - [ ]  On blue, create publication and replication slot:
     
     ```sql
@@ -217,6 +229,12 @@ Secret and SSM parameter names in this runbook are from the previous upgrade; co
     ALTER SUBSCRIPTION my_subscription ENABLE;
     ```
     
+- [ ]  On the jumpbox, start k6 run 2 (`replication`) and let it finish
+
+    ```bash
+    cd k6 && make constant RUN=replication
+    ```
+
 - [ ]  On blue, monitor replication lag
     
     ```sql
@@ -226,6 +244,13 @@ Secret and SSM parameter names in this runbook are from the previous upgrade; co
     ```
     
     - [ ]  Wait for `diff_size` and `diff_bytes` reach 0, replication has caught up.
+- [ ]  After k6 run 2 finishes and replication has caught up, verify no Communication from runs 1 and 2 is missing or duplicated on blue or green
+
+    ```bash
+    npm run verify-k6 -- k6/constant-slot-*.csv k6/constant-replication-*.csv
+    ```
+
+    - Any value MISSING on green means data was lost between blue and green; do not cut over until it is explained
 - [ ]  On green, analyze the database after replication has caught up. (staging took 20 minutes)
     - PG18 upgrades retain most optimizer statistics, but not extended statistics (`CREATE STATISTICS`), and the retained statistics predate everything replicated since the clone; run it anyway.
     - Treat errors as a cutover blocker: since PG17, ANALYZE runs index-expression functions with `search_path = pg_catalog, pg_temp`, so functions referencing unqualified `public` objects fail here.
@@ -264,12 +289,18 @@ Secret and SSM parameter names in this runbook are from the previous upgrade; co
 - [ ]  Run `npm run dashboard` (or `npm run dashboard:opentui`, which runs under Bun) in a separate tmux pane
 - [ ]  Run `npx tsx src/switchover.ts --dry-run --equivalency-start '<equivalency start>'`
     - [ ]  Review output
-- [ ]  Start k6 constant.js script
+- [ ]  Start k6 run 3 (`cutover`): `cd k6 && make constant RUN=cutover`
 - [ ]  Wait for no elevated load, batch jobs, etc. before continuing
 - [ ]  Run `npx tsx src/switchover.ts --no-dry-run --equivalency-start '<equivalency start>'`
     - [ ]  Review output
 - [ ]  Ensure server working as expected
 - [ ]  Review Cloudwatch logs for 500s
+- [ ]  After k6 run 3 finishes, verify every Communication from all three runs is on green; blue lacks the ones written after cutover, so check green only
+
+    ```bash
+    npm run verify-k6 -- --databases green k6/constant-slot-*.csv k6/constant-replication-*.csv k6/constant-cutover-*.csv
+    ```
+
 - [ ]  On green, disable and drop subscription (w/o the ALTER statement, the replication slot on blue is also dropped)
     
     ```sql
@@ -316,6 +347,7 @@ Secret and SSM parameter names in this runbook are from the previous upgrade; co
 ## Next day
 
 - [ ]  Rectify CDK config with new RDS cluster (w/o any shutdowns/replacements)
+- [ ]  Delete the k6 test Communications if unwanted; their identifier systems start with `pg-upgrade-`
 - [ ]  Shutdown/terminate blue database
 - [ ]  Shutdown/terminate PgBouncer server
 - [ ]  Shutdown/terminate jumpbox
