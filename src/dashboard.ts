@@ -27,12 +27,34 @@ const PGBOUNCER_DBS_Y = REPLICATION_LAG_Y + REPLICATION_LAG_HEIGHT + 1;
 const PGBOUNCER_DBS_HEIGHT = 10;
 const PGBOUNCER_POOLS_Y = PGBOUNCER_DBS_Y + PGBOUNCER_DBS_HEIGHT + 1;
 
-function makeConnectionListTable(options?: blessed.Widgets.ListTableOptions): blessed.Widgets.ListTableElement {
-  return blessed.listtable({
+/**
+ * blessed's ListTable draws its column junctions (┬/┴) over the top and bottom border rows after its
+ * children (including the label) have rendered, which stamps junction characters into the label text.
+ * Re-render the label afterwards so it stays on top.
+ * @param options - ListTable options; `parent`, `align`, and `border` default to the dashboard's shared settings.
+ * @returns The list table element.
+ */
+function makeListTable(options: blessed.Widgets.ListTableOptions): blessed.Widgets.ListTableElement {
+  const table = blessed.listtable({
     parent: screen,
     align: 'left',
-    tags: true,
     border: 'line',
+    ...options,
+  });
+  // `_label` is blessed's internal label box (set via the `label` option); @types/blessed doesn't declare it.
+  const withLabel = table as unknown as { _label?: blessed.Widgets.BoxElement };
+  const renderTable = table.render.bind(table);
+  table.render = () => {
+    const coords = renderTable();
+    withLabel._label?.render();
+    return coords;
+  };
+  return table;
+}
+
+function makeConnectionListTable(options?: blessed.Widgets.ListTableOptions): blessed.Widgets.ListTableElement {
+  return makeListTable({
+    tags: true,
     width: '49%',
     height: CONNECTION_HEIGHT,
     ...options,
@@ -50,33 +72,24 @@ const green = makeConnectionListTable({
   right: 0,
 });
 
-const replicationLag = blessed.listtable({
-  parent: screen,
+const replicationLag = makeListTable({
   label: 'Replication lag',
-  align: 'left',
-  border: 'line',
   top: REPLICATION_LAG_Y,
   left: 0,
   width: 100,
   height: REPLICATION_LAG_HEIGHT,
 });
 
-const pgbouncerDbs = blessed.listtable({
-  parent: screen,
+const pgbouncerDbs = makeListTable({
   label: 'PgBouncer databases',
-  align: 'left',
-  border: 'line',
   top: PGBOUNCER_DBS_Y,
   left: 0,
   width: 100,
   height: PGBOUNCER_DBS_HEIGHT,
 });
 
-const pgbouncerPools = blessed.listtable({
-  parent: screen,
+const pgbouncerPools = makeListTable({
   label: 'PgBouncer pools',
-  align: 'left',
-  border: 'line',
   top: PGBOUNCER_POOLS_Y,
   left: 0,
   width: 100,
