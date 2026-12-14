@@ -1,9 +1,9 @@
 import { check, sleep } from 'k6';
 import exec from 'k6/execution';
 import http from 'k6/http';
+import { authorization } from './auth.js';
 
 const baseUrl = (__ENV.BASE_URL || 'http://localhost:8103') + '/fhir/R4';
-const accessToken = __ENV.ACCESS_TOKEN;
 const DURATION = __ENV.DURATION || '30m';
 
 const commonOpts = {};
@@ -74,7 +74,7 @@ export function createComm() {
   const value = exec.instance.iterationsCompleted.toString();
   communication.identifier[0].value = value;
   const res = http.post(baseUrl + '/Communication', JSON.stringify(communication), {
-    headers: { Authorization: 'Bearer ' + accessToken, 'Content-Type': 'application/fhir+json' },
+    headers: { Authorization: authorization, 'Content-Type': 'application/fhir+json' },
     responseType: 'text',
   });
 
