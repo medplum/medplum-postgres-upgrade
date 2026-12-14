@@ -280,7 +280,7 @@ Secret and SSM parameter names in this runbook are from the previous upgrade; co
 - [ ]  Remove usage of readers from server config
     - [ ]  Copy arn stored in value of `/medplum/prod/ReaderDatabaseSecrets` to table above
     - [ ]  delete `/medplum/prod/ReaderDatabaseSecrets`
-    - [ ]  delete `/medplum/prod/readonlyDatabase.disableConnectionConfiguration` if present
+    - [ ]  delete `/medplum/prod/readonlyDatabase.disableConnectionConfiguration` if present; otherwise, `@medplum/server` still attempts to create a reader pool, with no connection details
     - [ ]  Redeploy
 - [ ]  Add PgBouncer to server config secret, NOT using `/medplum/${name}/databaseProxyEndpoint` since we need `ssl.rejectUnauthorized = false`
     - [ ]  Update `DatabaseSecrets` secret with value from `DB secret w/ pgbouncer` in table above
