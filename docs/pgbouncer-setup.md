@@ -97,13 +97,15 @@ sudo chmod 644 server.crt
 
 ### Configure PgBouncer
 
-Create the file `/etc/pgbouncer/blue.pgbouncer.ini` with the following contents:
+The cutover switches PgBouncer between two config files, `blue.pgbouncer.ini` and `green.pgbouncer.ini`, by repointing
+the `/etc/pgbouncer/pgbouncer.ini` symlink and reloading. After the switch, the new file is PgBouncer's entire
+configuration, so each file must contain the `[pgbouncer]` section, not only `[databases]`. PgBouncer rejects a reload
+whose config lacks it, logging `main section missing from config file` while keeping the old config. To keep the two
+files from drifting apart, put the shared settings in one file that both include.
+
+Create the file `/etc/pgbouncer/common.pgbouncer.ini` with the following contents:
 
 ```
-[databases]
-medplum = pool_mode=transaction pool_size=1000 dbname=medplum host=<BLUE-rds-cluster-endpoint-goes-here>
-green   = pool_mode=transaction pool_size=1000 dbname=medplum host=<GREEN-rds-cluster-endpoint-goes-here>
-
 [pgbouncer]
 # A good starting point is to match your database's `max_connections`.
 # The RDS postgres default formula is LEAST({DBInstanceClassMemory/9531392},5000)
@@ -128,14 +130,29 @@ auth_file = /etc/pgbouncer/userlist.txt
 admin_users = pgbouncer_admin
 ```
 
-Create the file `/etc/pgbouncer/green.pgbouncer.ini` with the same contents as `blue.pgbouncer.ini`
-except replace the `[databases]` section with the following:
+Create the file `/etc/pgbouncer/blue.pgbouncer.ini` with the following contents. Keep the `%include` line last: the
+included file switches to the `[pgbouncer]` section, so anything after it would be read as `[pgbouncer]` settings.
+
+```
+[databases]
+medplum = pool_mode=transaction pool_size=1000 dbname=medplum host=<BLUE-rds-cluster-endpoint-goes-here>
+green   = pool_mode=transaction pool_size=1000 dbname=medplum host=<GREEN-rds-cluster-endpoint-goes-here>
+
+%include /etc/pgbouncer/common.pgbouncer.ini
+```
+
+Create the file `/etc/pgbouncer/green.pgbouncer.ini` with the following contents, again with the `%include` line last:
 
 ```
 [databases]
 blue    = pool_mode=transaction pool_size=1000 dbname=medplum host=<BLUE-rds-cluster-endpoint-goes-here>
 medplum = pool_mode=transaction pool_size=1000 dbname=medplum host=<GREEN-rds-cluster-endpoint-goes-here>
+
+%include /etc/pgbouncer/common.pgbouncer.ini
 ```
+
+The `%include` path must be absolute; PgBouncer resolves relative paths from its working directory. Use the same RDS
+cluster endpoints as the `host` values in `db.config.json`: the switchover script compares them exactly.
 
 Create/update the file `/etc/pgbouncer/userlist.txt` with contents similar to that shown below. In addition
 to the user that connects to the Medplum database, specify another user `pgbouncer_admin` that will have
@@ -165,15 +182,21 @@ for each username/password combination.
 
 ### Create symlinks and update permissions
 
-Create a symlink from our blue config to `/etc/pgbouncer/pgbouncer.ini`, set some permissions, and reload PgBouncer:
+Create a symlink from our blue config to `/etc/pgbouncer/pgbouncer.ini`, set some permissions, and restart PgBouncer:
 
 ```
 cd /etc/pgbouncer
 sudo mv pgbouncer.ini default.pgbouncer.ini
-sudo chown postgres:postgres blue.pgbouncer.ini green.pgbouncer.ini userlist.txt
-sudo chmod 640 blue.pgbouncer.ini green.pgbouncer.ini userlist.txt
+sudo chown postgres:postgres common.pgbouncer.ini blue.pgbouncer.ini green.pgbouncer.ini userlist.txt
+sudo chmod 640 common.pgbouncer.ini blue.pgbouncer.ini green.pgbouncer.ini userlist.txt
 sudo ln -s blue.pgbouncer.ini pgbouncer.ini
 
 # the only time we want to `restart` instead of `reload` since the port pgbouncer listens on changed from 6432 to 5432
 sudo service pgbouncer restart
 ```
+
+Verify PgBouncer loaded the blue config: `sudo service pgbouncer status` should show it running, with no
+`main section missing` or `cannot load config file` errors in `/var/log/postgresql/pgbouncer.log`, and
+`SHOW DATABASES;` on the admin console (`make psql-pgbouncer` from the jumpbox) should show `medplum` pointing at blue.
+The switchover script's precheck then verifies `green.pgbouncer.ini` matches the running config outside `[databases]`
+and routes `medplum` to green.
