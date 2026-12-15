@@ -1,2 +1,6 @@
 node_modules/
 db.config.json
+
+# k6 run output: CSV results and web dashboard exports
+k6/*.csv
+k6/*.html
