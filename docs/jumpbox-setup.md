@@ -102,10 +102,13 @@ Host jumpbox
   IdentityFile ~/.ssh/<jumpbox-key-pair>.pem
 ```
 
-On the jumpbox, install NodeJS:
+On the jumpbox, install NodeJS 26 and make it nvm's default; `npm run sync-to-jumpbox` runs `npm ci` with the default
+version. The OpenTUI dashboard needs at least 26.9.0, the first release with `node:ffi` enabled by default; `engines`
+stops at 27 because `node:ffi` is still experimental and may change in a new major:
 
 ```bash
-nvm install v22
+nvm install v26
+nvm alias default 26
 ```
 
 From your machine, sync this repository to the jumpbox. The first sync also installs dependencies with `npm ci`:
