@@ -5,8 +5,14 @@ import type { BoxProps } from '@opentui/react';
 import type { Client, QueryResultRow } from 'pg';
 import { useCallback, useEffect, useState } from 'react';
 import type { ReactNode } from 'react';
-import type { ConnectionSummaryRow } from '../db';
-import {
+import { createRequire } from 'node:module';
+import type * as DbModule from '../db';
+
+// This dashboard is an ES module (src/opentui/package.json) because @opentui/core uses top-level await. ../db is
+// CommonJS, and Node exposes a CommonJS module's exports to ES module imports only as a default export, so load it with
+// require instead.
+const db = createRequire(import.meta.url)('../db') as typeof DbModule;
+const {
   BlueConnection,
   connect,
   ConnectionSummaryColumns,
@@ -20,7 +26,7 @@ import {
   PgBouncerDatabasesColumns,
   PgBouncerPoolsColumns,
   ReplicationLagColumns,
-} from '../db';
+} = db;
 
 // TextTable is a core renderable without a built-in React element; register it as <text-table>.
 declare module '@opentui/react' {
@@ -61,7 +67,7 @@ function formatAge(seconds: number | null): string {
 
 // Module-level so their identities are stable across renders (usePolledTable depends on them).
 const queryConnections: Query = async (client) =>
-  (await getConnectionSummary(client)).rows.map((row: ConnectionSummaryRow) => ({
+  (await getConnectionSummary(client)).rows.map((row: DbModule.ConnectionSummaryRow) => ({
     pid: row.pid,
     usename: row.usename,
     app: row.app,

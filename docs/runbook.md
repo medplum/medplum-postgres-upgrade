@@ -324,7 +324,7 @@ Secret and SSM parameter names in this runbook are from the previous upgrade; co
 ## Cutover during maintenance window
 
 - [ ]  Query CloudWatch logs for 500s
-- [ ]  Run `npm run dashboard` (or `npm run dashboard:opentui`, which runs under Bun) in a separate tmux pane
+- [ ]  Run `npm run dashboard` (or `npm run dashboard:opentui`) in a separate tmux pane
 - [ ]  Run `npx tsx src/switchover.ts --dry-run --equivalency-start '<equivalency start>' --max-precheck-lag-bytes <max precheck lag bytes> --replication-wait-ms <replication wait ms>`
     - [ ]  Review output
     - [ ]  If the precheck lists blue client connections that bypass PgBouncer, move writers to PgBouncer before continuing; anything they write to blue after cutover never reaches green. A read-only client you will repoint to green after cutover (e.g. ClickHouse's `postgresql()` from EKS) can be allowed with `--allow-direct-client <address>` on both switchover runs
