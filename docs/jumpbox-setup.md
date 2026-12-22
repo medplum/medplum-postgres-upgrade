@@ -27,7 +27,9 @@ Network settings
   Firewall (security groups)
     Create a new "jumpbox" security group
     Inbound Security Group Rules: Add SSH w/ "My IP" as source type
-    Then allow TCP 5432 from it on the database security group; see "Security groups" in docs/runbook.md
+    Then allow TCP 5432 from it on blue's and green's database security groups, and on the PgBouncer security group;
+      see "Security groups" in docs/runbook.md. If infrastructure as code manages the database security groups, add the
+      rules there instead of by hand.
 ```
 
 The jumpbox must be in your RDS writer's AZ, and newer instance families are not offered in every AZ. Confirm
