@@ -100,8 +100,12 @@ Secret and SSM parameter names in this runbook are from the previous upgrade; co
 
 ## 24 hours ahead of maintenance window
 
-- [ ]  Freeze deploys until cutover is complete; DDL is not replicated
-    - [ ]  Confirm no post-deploy migrations are pending or running, and none will start before cutover
+- [ ]  Freeze schema changes until cutover is complete; logical replication copies rows, not DDL
+    - [ ]  Deploys are fine if the release adds no schema migrations; the server runs them at startup
+    - [ ]  Confirm no post-deploy migrations are pending or running, and none will start before cutover; some issue DDL (e.g. `CREATE INDEX CONCURRENTLY`), and large backfills add replication lag
+    - [ ]  No DDL by hand either, e.g. an index added while chasing a slow query
+    - If DDL does reach blue: a new column or table stops green's apply worker with an error (nothing is lost); run the same DDL on green, plus `ALTER SUBSCRIPTION my_subscription REFRESH PUBLICATION` for a new table. A new index doesn't stop replication, but green won't have it.
+    - [ ]  No deploys at all from removing reader usage until green's readers are back in the server config; the runbook's own redeploys run then
 - [ ]  On blue, ensure all tables have PKEY or REPLICA IDENTITY FULL
     - [ ]  Run all `ALTER TABLE` statements output by the query below
     - [ ]  Verify no rows are returned by the query below
@@ -166,7 +170,7 @@ Secret and SSM parameter names in this runbook are from the previous upgrade; co
 - [ ]  Create green cluster via Actions -> Create clone
     - [ ]  DB Instance Identifier `medplum<stackname>-backenddatabase-pg18`
     - [ ]  Choose green's subnet group and security group created above. Choose only green's security group, not blue's other groups (e.g. console-created `rds-ec2-*` pairs)
-    - [ ]  Choose the instance class and number of readers green will run with in production; changing them later means restarts
+    - [ ]  Choose the instance class green will run with in production; changing it later means restarts. Create only the writer, as rehearsed; adding readers later doesn't restart it. Pick availability zones that offer the class (`aws rds describe-orderable-db-instance-options`); not every AZ in the subnet group does.
     - [ ]  Storage: choose the same as blue explicitly (e.g. Aurora I/O-Optimized) rather than relying on the default
     - [ ]  Turn Enhanced Monitoring off; AWS rejects a clone created with it ("You can enable Performance Insights or set the Enhanced Monitoring interval only when restoring from a source Aurora Limitless DB cluster"). Turn it on after the clone exists.
     - [ ]  Specify Initial database name as `medplum`
@@ -200,9 +204,9 @@ Secret and SSM parameter names in this runbook are from the previous upgrade; co
     DROP PUBLICATION my_publication;
     ```
     
-- [ ]  On green, turn on Enhanced Monitoring and Performance Insights / Database Insights in a modification of their own, before the upgrade, so the major version request carries nothing else. Database Insights' Advanced mode needs a Performance Insights retention of at least 465 days.
 - [ ]  On green, upgrade to desired Major version, e.g. 18.7
     - [ ]  Choose the PG18 cluster and instance parameter groups created above, and apply immediately
+    - [ ]  Turn on Enhanced Monitoring and Performance Insights / Database Insights in the same modification, or in one of their own before it; staging's upgrade carried them. Database Insights' Advanced mode needs a Performance Insights retention of at least 465 days.
     - [ ]  Expect the timings measured in the rehearsal (about 8.5 minutes offline, 10.5 in total for 4.7 TB), including the extra restart when the parameter groups are applied
 - [ ]  On green, upgrade extensions to newest versions. The rehearsal needed `btree_gist` 1.7 → 1.8 (203 indexes use it; the update took 1 s) and `pg_stat_statements` 1.10 → 1.12
     
@@ -326,11 +330,11 @@ Secret and SSM parameter names in this runbook are from the previous upgrade; co
     ```
     
 
-- [ ]  If blue is an Aurora global database (cross-region DR), give green its own before cutover: create a global database from green and add a secondary in the DR region, with PG18 parameter groups there that match green's tuning. Creating the secondary copies the whole volume to the other region, which can take hours; done after cutover, production runs without cross-region DR for that long. A secondary can have no instances (headless) to save cost; add an instance before failing over to it.
+- [ ]  Add green's readers, if it was created with the writer only
+- [ ]  If blue is an Aurora global database (cross-region DR), give green its own before cutover, as soon as replication is verified: create a global database from green and add a secondary in the DR region, with PG18 parameter groups there that match green's tuning. Creating the secondary copies the whole volume to the other region, which can take hours; done after cutover, production runs without cross-region DR for that long. A secondary can have no instances (headless) to save cost; add an instance before failing over to it.
 
 ## 1 hour before maintenance window
 
-- [ ]  Add readers to green cluster
 - [ ]  Remove usage of readers from server config
     - [ ]  Copy arn stored in value of `/medplum/prod/ReaderDatabaseSecrets` to table above
     - [ ]  Record every `/medplum/prod/readonlyDatabase.*` parameter and its value in `readonlyDatabase.* parameters` in table above
