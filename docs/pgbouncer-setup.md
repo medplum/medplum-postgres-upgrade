@@ -25,9 +25,10 @@ Network settings
   Auto-assign public IP - Should NOT have a Public IP since it's in private subnet
     Disable
 
-  Firewall (security groups) - select existing security groups; their rules are in "Security groups" in docs/runbook.md
-    Medplum<Name>-PgBouncer - create it first; SSH from the jumpbox security group only
-    <database security group> - the security group on your RDS cluster
+  Firewall (security groups) - select an existing security group; its rules are in "Security groups" in docs/runbook.md
+    Medplum<Name>-PgBouncer - create it first: SSH from the jumpbox security group, and TCP 5432 from
+      MedplumSecurityGroup (the Medplum servers) and the jumpbox security group
+    Don't also select the database security group; the database security groups name this group as a source instead
 ```
 
 `m8a.2xlarge` has 8 physical cores at 4.5 GHz and 3.75 Gbps baseline / 15 Gbps burst network bandwidth; the `m5.2xlarge`

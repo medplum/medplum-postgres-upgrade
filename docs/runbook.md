@@ -22,7 +22,7 @@ Secret and SSM parameter names in this runbook are from the previous upgrade; co
 | equivalency start (UTC) | e.g. 2026-12-10 15:00:00 (~30 minutes before green clone created) |
 | max precheck lag bytes | e.g. 1048576; see "Choose the switchover's replication lag thresholds" |
 | replication wait ms | e.g. 2000; see "Choose the switchover's replication lag thresholds" |
-| extensions upgraded | e.g. pg_trgm 1.4 --> 1.6 |
+| extensions upgraded | e.g. btree_gist 1.7 --> 1.8, pg_stat_statements 1.10 --> 1.12 |
 | ReaderDatabaseSecret value | e.g. arn:aws:secretsmanager:us-east-1:123412341234:secret:MedplumProdDatabaseReaderInstance-xxxxxx |
 | readonlyDatabase.* parameters | e.g. disableConnectionConfiguration = true, ssl.require = true |
 | DB secret w/ blue |  |
@@ -51,7 +51,8 @@ Secret and SSM parameter names in this runbook are from the previous upgrade; co
     ```
 
     - [ ]  If any differ, update the cluster parameter group and restart the database to apply (`rds.logical_replication` is static; the restart drops connections)
-- [ ]  Verify blue's engine version can be upgraded directly to the target version (e.g. 16.8 → 18.6)
+- [ ]  Choose the target version: the newest minor release of the target major (e.g. 18.7, which fixed several CVEs over 18.6). Upgrade staging to it first, so the version prod gets has run somewhere.
+- [ ]  Verify blue's engine version can be upgraded directly to the target version (e.g. 16.8 → 18.7)
 
     ```bash
     aws rds describe-db-engine-versions --engine aurora-postgresql --engine-version 16.8 \
@@ -67,13 +68,27 @@ Secret and SSM parameter names in this runbook are from the previous upgrade; co
     ```
 
     - [ ]  Include the logical replication settings above so the next upgrade needs no restart
+    - [ ]  Compare each parameter's type and allowed values in a PG18 group before copying it; some changed. PG18's `log_connections` takes a list of connection stages instead of a boolean: `receipt,authentication,authorization` is what `1` meant, and `1` is rejected.
+    - [ ]  Leave out a fixed `effective_cache_size` if green's instance class differs from blue's. A fixed value sized for blue is wrong for green; AWS's default is a formula on the instance's memory (set on the instance parameter group), so it follows the class.
     - [ ]  Decide `rds.force_ssl`: Aurora PostgreSQL 17+ defaults it to 1 (16 defaults to 0), and `--source user` above does not list defaults. Check blue with `SHOW rds.force_ssl;`. If blue is 0, either set 0 explicitly in the PG18 cluster group, or make sure the Medplum servers' database config uses SSL, since they connect directly to green after cutover. This repo's scripts already connect with SSL (see `db.config.template.json`)
-- [ ]  Set up security groups before provisioning PgBouncer and the jumpbox; see [Security groups](#security-groups) below
-    - [ ]  Create the jumpbox and PgBouncer security groups in the Medplum VPC
-    - [ ]  Add the rules marked "add" to the database security group
+- [ ]  Set up the jumpbox and PgBouncer security groups before provisioning PgBouncer and the jumpbox; see [Security groups](#security-groups) below
+    - [ ]  Create the jumpbox and PgBouncer security groups in the Medplum VPC, with the rules marked "add (new SG)" for them
+    - [ ]  Add the rules marked "add" to blue's database security group; green's gets its rules in the next step. If the database security groups are managed by infrastructure as code (Terraform, CDK), add the rules there; rules added by hand drift from it.
     - [ ]  Copy PgBouncer SG ID above
     - [ ]  Copy Jumpbox SG ID above
-    - [ ]  Copy rules added to the database security group above
+    - [ ]  Copy rules added to the database security groups above
+- [ ]  Create green's subnet group and database security group. Name them without a version, e.g. `medplum-<env>-db-<region>` for both, so later upgrades reuse them instead of creating new ones; see [Security groups](#security-groups) below
+    - [ ]  Subnet group: supply a description, use the Medplum VPC, and match the AZs and subnets of blue's subnet group
+    - [ ]  Security group: inbound TCP 5432 from every source blue's database security group allows (`MedplumSecurityGroup` and other existing clients such as EKS), from the jumpbox and PgBouncer security groups, from itself, and from blue's database security group (blue subscribes back to green for a rollback after cutover)
+    - [ ]  Outbound: keep the default allow-all rule, or restrict it to TCP 5432 to itself and to blue's database security group; green's subscription connects out to blue. Terraform's `aws_security_group` removes the default allow-all rule, so add the outbound rules explicitly there.
+    - [ ]  On blue's database security group, add inbound TCP 5432 from green's security group
+    - [ ]  Copy the subnet group name and security group ID in the table above
+- [ ]  Rehearse the major version upgrade on a throwaway clone of blue. It times the outage and runs AWS's upgrade prechecks on a cluster nobody uses.
+    - [ ]  Create a clone of blue (Actions -> Create clone, or `aws rds restore-db-cluster-to-point-in-time --restore-type copy-on-write --use-latest-restorable-time`) with one instance of green's class, in the subnet group and security group green will use; turn Enhanced Monitoring off (a clone can't be created with it)
+    - [ ]  Upgrade it to the target version with the PG18 parameter groups, applied immediately, and record the timings from the cluster's **Logs & events**. Medplum's prod rehearsal (4.7 TB, `db.r8gd.4xlarge`, 16.8 → 18.7): prechecks 2 s, then 502 s offline (pre-upgrade snapshot 2.5 min, volume clone 1.5 min, writer upgrade 4 min), plus one more restart of about 16 s about 1.5 minutes after "The primary instance is ready for connections", when the parameter groups were applied; about 10.5 minutes in total. Staging (16.9 → 18.6) was offline 470 s.
+    - [ ]  Ignore "The parameter max_wal_senders was set to a value incompatible with replication. It has been adjusted from 10 to 20." events on the clone; `SHOW max_wal_senders` still returns the parameter group's value
+    - [ ]  Connect and run the post-upgrade steps below: the extension updates and the missing-statistics `ANALYZE` (about 3 minutes for 81 tables in the rehearsal). `ANALYZE` errors here are cutover blockers on green too.
+    - [ ]  Delete the clone, then the **manual** snapshot the upgrade created (`preupgrade-<cluster>-<from>-to-<to>-<timestamp>`); a manual snapshot is kept until deleted
 - [ ]  Provision PgBouncer server based on`docs/pgbouncer-setup.md`
     - [ ]  On PgBouncer, verify `sudo apt update` and `nc -zv <blue-host> 5432` succeed; see "Verify network access" in `docs/pgbouncer-setup.md`
 - [ ]  Provision jumpbox server
@@ -148,21 +163,12 @@ Secret and SSM parameter names in this runbook are from the previous upgrade; co
     ```
     
 - [ ]  Write output from `pg_create_logical_replication_slot` query into `blue create replication slot output` in table above
-- [ ]  Create Subnets Group named like `medplum<name>-backenddatabaseclusterpg18subnets`
-    - [ ]  Supply a description
-    - [ ]  Use correct VPC
-    - [ ]  Match AZs and Subnets from previous subnets group
-    - [ ]  Copy subnet group name in table above
-- [ ]  Create Security Group named like `Medplum<Name>-BackEndDatabaseCluterPG18SecurityGroup` for green; see [Security groups](#security-groups) below
-    - [ ]  Inbound TCP 5432 from every source the database security group allows (`MedplumSecurityGroup`, jumpbox, PgBouncer, and other existing clients such as EKS)
-    - [ ]  Keep the default allow-all outbound rule; green connects out to blue for the subscription
-    - [ ]  On the database security group (blue's), add inbound TCP 5432 from this security group
-    - [ ]  Use correct VPC
-    - [ ]  Copy security group ID in table above
 - [ ]  Create green cluster via Actions -> Create clone
     - [ ]  DB Instance Identifier `medplum<stackname>-backenddatabase-pg18`
-    - [ ]  Choose subnet group created above
-    - [ ]  Choose security group created above
+    - [ ]  Choose green's subnet group and security group created above. Choose only green's security group, not blue's other groups (e.g. console-created `rds-ec2-*` pairs)
+    - [ ]  Choose the instance class and number of readers green will run with in production; changing them later means restarts
+    - [ ]  Storage: choose the same as blue explicitly (e.g. Aurora I/O-Optimized) rather than relying on the default
+    - [ ]  Turn Enhanced Monitoring off; AWS rejects a clone created with it ("You can enable Performance Insights or set the Enhanced Monitoring interval only when restoring from a source Aurora Limitless DB cluster"). Turn it on after the clone exists.
     - [ ]  Specify Initial database name as `medplum`
     - [ ]  Log exports > check PostgreSQL log
     - [ ]  Enable deletion protection
@@ -194,9 +200,11 @@ Secret and SSM parameter names in this runbook are from the previous upgrade; co
     DROP PUBLICATION my_publication;
     ```
     
-- [ ]  On green, upgrade to desired Major version, e.g. 18.6
-    - [ ]  Choose the PG18 cluster and instance parameter groups created above
-- [ ]  On green, upgrade extensions to newest versions
+- [ ]  On green, turn on Enhanced Monitoring and Performance Insights / Database Insights in a modification of their own, before the upgrade, so the major version request carries nothing else. Database Insights' Advanced mode needs a Performance Insights retention of at least 465 days.
+- [ ]  On green, upgrade to desired Major version, e.g. 18.7
+    - [ ]  Choose the PG18 cluster and instance parameter groups created above, and apply immediately
+    - [ ]  Expect the timings measured in the rehearsal (about 8.5 minutes offline, 10.5 in total for 4.7 TB), including the extra restart when the parameter groups are applied
+- [ ]  On green, upgrade extensions to newest versions. The rehearsal needed `btree_gist` 1.7 → 1.8 (203 indexes use it; the update took 1 s) and `pg_stat_statements` 1.10 → 1.12
     
     ```sql
     SELECT extname, extversion FROM pg_extension ORDER BY extname;
@@ -204,7 +212,23 @@ Secret and SSM parameter names in this runbook are from the previous upgrade; co
     
     ALTER EXTENSION extension_name UPDATE TO 'new_version';
     ```
-    
+
+- [ ]  On green, analyze the tables `pg_upgrade` left without statistics. Its log says "Some statistics are not transferred by pg_upgrade": PG18 keeps column statistics but not extended statistics, and tables that were never analyzed on blue (e.g. rarely used resource types below autovacuum's analyze threshold, or columns added by migrations since their last analyze) have none either. In the rehearsal this was 81 tables and took about 3 minutes.
+    - The PG18 cluster parameter group's `statement_timeout` (60 s) applies to maintenance sessions too, and `idle_in_transaction_session_timeout` (30 s) ends sessions left in `BEGIN`; lift the statement timeout for the session.
+
+    ```bash
+    PGOPTIONS='-c statement_timeout=0' vacuumdb --host <green-host> --username <admin-user> --all --analyze-in-stages --missing-stats-only
+    ```
+
+- [ ]  Optional: on green, re-store the master user's password as SCRAM. A cluster created on older Aurora versions may store it as MD5; PG18 still accepts MD5, but MD5 passwords are deprecated in PostgreSQL 18, and the RDS Data API (and the console's query editor) only accept SCRAM-stored passwords on PostgreSQL 14+. Setting the **same** password again stores it with PG18's default `password_encryption` (`scram-sha-256`) and doesn't affect existing clients. Pass the password through a private file, not the command line:
+
+    ```bash
+    umask 077; f=$(mktemp)
+    aws secretsmanager get-secret-value --secret-id <database secret> --query SecretString --output text \
+      | jq '{DBClusterIdentifier: "<green cluster id>", MasterUserPassword: .password, ApplyImmediately: true}' > "$f"
+    aws rds modify-db-cluster --cli-input-json "file://$f"; rm -f "$f"
+    ```
+
 - [ ]  On green, create subscription. transaction and SET LOCALs to prevent password being logged.
   `streaming = off` pins the behavior proven in the previous upgrade; PG18 changed the default to `parallel`.
   `sslmode=require` refuses an unencrypted connection to blue, and `connect_timeout=5` makes an unreachable blue fail within
@@ -302,6 +326,8 @@ Secret and SSM parameter names in this runbook are from the previous upgrade; co
     ```
     
 
+- [ ]  If blue is an Aurora global database (cross-region DR), give green its own before cutover: create a global database from green and add a secondary in the DR region, with PG18 parameter groups there that match green's tuning. Creating the secondary copies the whole volume to the other region, which can take hours; done after cutover, production runs without cross-region DR for that long. A secondary can have no instances (headless) to save cost; add an instance before failing over to it.
+
 ## 1 hour before maintenance window
 
 - [ ]  Add readers to green cluster
@@ -389,10 +415,13 @@ Secret and SSM parameter names in this runbook are from the previous upgrade; co
 - [ ]  Rectify CDK config with new RDS cluster (w/o any shutdowns/replacements)
 - [ ]  Delete the k6 test Communications if unwanted; their identifier systems start with `pg-upgrade-`
 - [ ]  Shutdown/terminate blue database
+    - [ ]  If blue was a global database, remove its secondary and global database too
+    - [ ]  Remove the rules between blue's and green's database security groups, then blue's database security group itself, if nothing else uses it; green's version-free security group is the one the next upgrade reuses
+- [ ]  Delete the manual snapshot the major version upgrade created on green (`preupgrade-<green cluster>-<from>-to-<to>-<timestamp>`) once you no longer need it as a fallback; manual snapshots are kept until deleted
 - [ ]  Shutdown/terminate PgBouncer server
 - [ ]  Shutdown/terminate jumpbox
 - [ ]  Clean up security groups
-    - [ ]  Remove rules added to the database security group first; a security group referenced by another group's rule cannot be deleted
+    - [ ]  Remove the jumpbox and PgBouncer rules from the database security groups first; a security group referenced by another group's rule cannot be deleted
     - [ ]  Delete PgBouncer security group
     - [ ]  Delete Jumpbox security group
 - [ ]  Update dashboards
@@ -408,27 +437,36 @@ selecting security groups, or the form rejects them.
 | Jumpbox, e.g. `Medplum<Name>-Jumpbox` | jumpbox | inbound | TCP 22 | your IP (/32) | SSH to the jumpbox | add (new SG) |
 | Jumpbox | jumpbox | outbound | all | `0.0.0.0/0` | psql, SSH, and apt from the jumpbox | default |
 | PgBouncer, e.g. `Medplum<Name>-PgBouncer` | PgBouncer | inbound | TCP 22 | jumpbox SG | switchover script SSHes in to swap the config and reload | add (new SG) |
+| PgBouncer | PgBouncer | inbound | TCP 5432 | `MedplumSecurityGroup` | Medplum servers to PgBouncer | add (new SG) |
+| PgBouncer | PgBouncer | inbound | TCP 5432 | jumpbox SG | psql, switchover script, and dashboard to PgBouncer | add (new SG) |
 | PgBouncer | PgBouncer | outbound | all | `0.0.0.0/0` | PgBouncer to blue and green; apt through the NAT gateway | default; required |
-| Database, the SG on blue | blue and PgBouncer | inbound | TCP 5432 | `MedplumSecurityGroup` | Medplum servers to PgBouncer | existing |
-| Database | blue and PgBouncer | inbound | TCP 5432 | jumpbox SG | psql, switchover script, and dashboard to blue and PgBouncer | add if missing |
-| Database | blue and PgBouncer | inbound | TCP 5432 | PgBouncer SG | PgBouncer to blue | add |
-| Database | blue and PgBouncer | inbound | TCP 5432 | green SG | green's subscription connects to blue | add |
-| Database | blue and PgBouncer | inbound | TCP 5432 | other existing database clients, e.g. EKS | keep whatever else already connects to blue | existing |
-| Green, e.g. `Medplum<Name>-BackEndDatabaseClusterPG18SecurityGroup` | green | inbound | TCP 5432 | `MedplumSecurityGroup` | Medplum servers to green after cutover | add (new SG) |
-| Green | green | inbound | TCP 5432 | jumpbox SG | psql, switchover script, and dashboard to green | add (new SG) |
-| Green | green | inbound | TCP 5432 | PgBouncer SG | PgBouncer to green | add (new SG) |
-| Green | green | inbound | TCP 5432 | other existing database clients, e.g. EKS | clients repointed to green after cutover | add (new SG) |
-| Green | green | outbound | all | `0.0.0.0/0` | green's subscription connects to blue | default; required |
+| Blue's database SG, the SG on blue | blue | inbound | TCP 5432 | `MedplumSecurityGroup` | Medplum servers to blue before cutover | existing |
+| Blue's database SG | blue | inbound | TCP 5432 | jumpbox SG | psql, switchover script, and dashboard to blue | add if missing |
+| Blue's database SG | blue | inbound | TCP 5432 | PgBouncer SG | PgBouncer to blue | add |
+| Blue's database SG | blue | inbound | TCP 5432 | green's database SG | green's subscription connects to blue | add |
+| Blue's database SG | blue | inbound | TCP 5432 | other existing database clients, e.g. EKS | keep whatever else already connects to blue | existing |
+| Green's database SG, version-free, e.g. `medplum-<env>-db-<region>` | green | inbound | TCP 5432 | `MedplumSecurityGroup` | Medplum servers to green after cutover | add (new SG) |
+| Green's database SG | green | inbound | TCP 5432 | jumpbox SG | psql, switchover script, and dashboard to green | add (new SG) |
+| Green's database SG | green | inbound | TCP 5432 | PgBouncer SG | PgBouncer to green | add (new SG) |
+| Green's database SG | green | inbound | TCP 5432 | other existing database clients, e.g. EKS | clients repointed to green after cutover | add (new SG) |
+| Green's database SG | green | inbound | TCP 5432 | itself | replication between database clusters in this group, i.e. the next upgrade's blue and green | add (new SG) |
+| Green's database SG | green | inbound | TCP 5432 | blue's database SG | blue subscribes back to green, for a rollback after cutover | add (new SG) |
+| Green's database SG | green | outbound | all, or TCP 5432 to itself and to blue's database SG | `0.0.0.0/0` or those groups | green's subscription connects to blue; the next upgrade's clusters connect to each other | default, or restrict |
 
+- Don't attach a database security group to PgBouncer or the jumpbox. A member of a group gets every inbound rule that
+  group grants, so PgBouncer would be reachable by every database client, and through the group's self rule it could reach
+  every database cluster in it. Give PgBouncer and the jumpbox only their own groups, and let the database groups name them as sources.
 - A security group does not let its members reach each other unless one of its rules names the group itself as the source;
-  only a VPC's default security group has that rule built in. Attaching the database security group to PgBouncer gives
-  PgBouncer that group's inbound rules, but PgBouncer can only reach blue because of the rule allowing the PgBouncer security group.
-- An instance's allowed traffic is the union of its security groups' rules. The database security group may have no outbound
-  rules, so the PgBouncer security group must keep its default allow-all outbound rule.
-- Use a new security group for green rather than reusing the database security group. A new security group starts with an
-  allow-all outbound rule, which green's subscription needs to connect to blue; the database security group may have none.
-  Reusing it on green requires adding an outbound rule to it and an inbound rule naming itself as the source. Without
-  either, `CREATE SUBSCRIPTION` cannot reach blue and fails after its `connect_timeout`.
+  only a VPC's default security group has that rule built in. Green's group has that self rule so the next upgrade, whose
+  blue and green both use it, can replicate between them. With restricted outbound rules, the matching outbound self rule
+  is needed too. Without them, `CREATE SUBSCRIPTION` cannot reach blue and fails after its `connect_timeout`.
+- Green's database security group and subnet group have no version in their names, and the next upgrade reuses them.
+  Keep only database clusters in that group.
+- An instance's allowed traffic is the union of its security groups' rules. The PgBouncer security group must keep its
+  default allow-all outbound rule.
+- If the database security groups are managed by infrastructure as code (Terraform, CDK), add these rules there; rules
+  added by hand drift from it. Terraform's `aws_security_group` removes AWS's default allow-all outbound rule, so outbound
+  rules must be declared.
 
 ### Helpful debugging queries
 
