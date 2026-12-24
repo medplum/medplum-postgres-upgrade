@@ -16,7 +16,7 @@ import {
   resumeDatabase,
   sleep,
 } from './db';
-import { DRY_RUN_PREFIX, equivalencyStartOption, prefix, shutdown, yesOrNo } from './utils';
+import { DRY_RUN_PREFIX, equivalencyStartOption, prefix, shutdown, timestampConsole, yesOrNo } from './utils';
 
 type CutoverParams = {
   dbName: 'medplum';
@@ -31,6 +31,10 @@ type CutoverParams = {
   allowedDirectClients: string[];
   maxPrecheckLagBytes: number;
   replicationWaitMs: number;
+  longTransactionSeconds: number;
+  quietWaitMs: number;
+  pauseCancelAfterMs: number;
+  maxClientConnLookbackMinutes: number;
 };
 
 let ssh: NodeSSH | undefined;
@@ -48,6 +52,10 @@ export async function cutover({
   allowedDirectClients,
   maxPrecheckLagBytes,
   replicationWaitMs,
+  longTransactionSeconds,
+  quietWaitMs,
+  pauseCancelAfterMs,
+  maxClientConnLookbackMinutes,
 }: CutoverParams): Promise<boolean> {
   ssh = new NodeSSH();
 
@@ -122,6 +130,8 @@ export async function cutover({
   });
   console.log('PgBouncer server and process is running and accessible');
 
+  await checkPgBouncerClientLimit({ ssh, pgbouncerClient, lookbackMinutes: maxClientConnLookbackMinutes });
+
   if (!(await yesOrNo(`\ndryRun=${dryRun}\nPrecondition checks passed. Begin cutover?`))) {
     process.exit(0);
   }
@@ -132,11 +142,18 @@ export async function cutover({
   await checkServerVersions({ blueClient, greenClient, proxyClient, proxying: 'blue' });
   await checkBlueClients({ blueClient, allowedDirectClients });
 
-  await pauseDatabase({ pgbouncerClient, dbName, dryRun });
+  const pgbouncerAddresses = await getPgBouncerAddresses();
+  await waitForNoLongTransactions({
+    blueClient,
+    pgbouncerAddresses,
+    seconds: longTransactionSeconds,
+    maxWaitMs: quietWaitMs,
+  });
+  await pauseWithMonitoring({ pgbouncerClient, blueClient, pgbouncerAddresses, dbName, dryRun, pauseCancelAfterMs });
 
   const promises: Promise<any>[] = [];
   try {
-    promises.push(waitForReplication({ client: blueClient, replicationSlotName, waitMs: replicationWaitMs }));
+    promises.push(waitForReplication({ client: blueClient, replicationSlotName, waitMs: replicationWaitMs, dryRun }));
   } catch (err) {
     console.error('Error initializing waitForReplication:', err);
     await resumeDatabase({ pgbouncerClient, dbName, dryRun });
@@ -219,7 +236,9 @@ async function synchronizeSequences({
         [sequence]
       );
       if (owners.rows.length > 1) {
-        throw new Error(`Expected at most one column owning sequence ${sequence} but got ` + JSON.stringify(owners.rows));
+        throw new Error(
+          `Expected at most one column owning sequence ${sequence} but got ` + JSON.stringify(owners.rows)
+        );
       }
 
       const owner = owners.rows[0];
@@ -312,7 +331,11 @@ type WaitForPrecheckLagParams = { client: Client; replicationSlotName: string; m
  * @param params.replicationSlotName - The logical replication slot green's subscription uses.
  * @param params.maxLagBytes - Lag, in bytes, at or below which to proceed.
  */
-async function waitForPrecheckLag({ client, replicationSlotName, maxLagBytes }: WaitForPrecheckLagParams): Promise<void> {
+async function waitForPrecheckLag({
+  client,
+  replicationSlotName,
+  maxLagBytes,
+}: WaitForPrecheckLagParams): Promise<void> {
   const start = Date.now();
   for (;;) {
     const diffBytes = await getReplicationLagForSlot(client, replicationSlotName);
@@ -330,20 +353,44 @@ async function waitForPrecheckLag({ client, replicationSlotName, maxLagBytes }: 
   }
 }
 
-type WaitForReplicationParams = { client: Client; replicationSlotName: string; waitMs: number };
-async function waitForReplication({ client, replicationSlotName, waitMs }: WaitForReplicationParams): Promise<void> {
-  console.log(`Waiting up to ${waitMs} ms for replication lag to reach 0...`);
+type WaitForReplicationParams = { client: Client; replicationSlotName: string; waitMs: number; dryRun: boolean };
+
+/**
+ * Waits, while traffic is paused, for replication lag to reach 0. A dry run doesn't pause traffic, so blue keeps
+ * writing and lag rarely reaches 0: its result says nothing about the real pause, and a timeout doesn't stop the dry
+ * run.
+ * @param params - The parameters.
+ * @param params.client - Connection to blue.
+ * @param params.replicationSlotName - The logical replication slot green's subscription uses.
+ * @param params.waitMs - How long to wait before giving up.
+ * @param params.dryRun - Whether traffic is only simulated as paused.
+ */
+async function waitForReplication({
+  client,
+  replicationSlotName,
+  waitMs,
+  dryRun,
+}: WaitForReplicationParams): Promise<void> {
+  console.log(prefix(dryRun) + `Waiting up to ${waitMs} ms for replication lag to reach 0...`);
   const start = Date.now();
   for (;;) {
     const diffBytes = await getReplicationLagForSlot(client, replicationSlotName);
     const elapsed = Date.now() - start;
     if (diffBytes <= 0) {
-      console.log(`Replication lag converged in ${elapsed} ms`);
+      console.log(prefix(dryRun) + `Replication lag converged in ${elapsed} ms`);
       return;
     }
 
-    console.log(`Replication lag: ${diffBytes} bytes after ${elapsed} ms`);
+    console.log(prefix(dryRun) + `Replication lag: ${diffBytes} bytes after ${elapsed} ms`);
     if (elapsed >= waitMs) {
+      if (dryRun) {
+        console.log(
+          DRY_RUN_PREFIX +
+            `Replication lag did not reach 0 within ${waitMs} ms (last: ${diffBytes} bytes). Traffic isn't paused in a ` +
+            'dry run, so this is expected and says nothing about the real pause; continuing.'
+        );
+        return;
+      }
       throw new Error(`Replication lag did not reach 0 within ${waitMs} ms. Last diff_bytes: ${diffBytes}`);
     }
 
@@ -411,7 +458,10 @@ async function readRemoteFile(ssh: NodeSSH, path: string): Promise<string> {
  */
 async function checkNewPgBouncerConfig(ssh: NodeSSH, newTarget: 'green' | 'blue'): Promise<void> {
   const newConfigPath = PgBouncerConfigPaths[newTarget];
-  const [currentText, newText] = await Promise.all([readRemoteFile(ssh, configPath), readRemoteFile(ssh, newConfigPath)]);
+  const [currentText, newText] = await Promise.all([
+    readRemoteFile(ssh, configPath),
+    readRemoteFile(ssh, newConfigPath),
+  ]);
   console.log(`New PgBouncer config ${newConfigPath}:\n${newText}`);
 
   const current = parsePgBouncerIni(currentText);
@@ -446,7 +496,7 @@ type CheckBlueClientsParams = { blueClient: Client; allowedDirectClients: string
  * @param params.allowedDirectClients - Addresses confirmed safe to leave connected directly to blue.
  */
 async function checkBlueClients({ blueClient, allowedDirectClients }: CheckBlueClientsParams): Promise<void> {
-  const pgbouncerAddresses = (await lookup(PgbouncerConnection.host, { all: true })).map((a) => a.address);
+  const pgbouncerAddresses = await getPgBouncerAddresses();
   const jumpbox = (await blueClient.query<{ addr: string }>('SELECT host(inet_client_addr()) AS addr')).rows[0].addr;
   const allowed = new Set([...pgbouncerAddresses, jumpbox, ...allowedDirectClients]);
 
@@ -466,13 +516,229 @@ async function checkBlueClients({ blueClient, allowedDirectClients }: CheckBlueC
   const direct = clients.rows.filter((row) => !allowed.has(row.client_addr));
   if (direct.length) {
     console.table(direct);
+    const directAddresses = [...new Set(direct.map((row) => row.client_addr))].join(', ');
     throw new Error(
-      `Blue has client connections that bypass PgBouncer (${pgbouncerAddresses.join(', ')}) and the jumpbox (${jumpbox}). ` +
+      `Blue has client connections from ${directAddresses}, which bypass PgBouncer ` +
+        `(${pgbouncerAddresses.join(', ')}) and the jumpbox (${jumpbox}). ` +
         'They would keep using blue after the cutover. Move them to PgBouncer, or pass --allow-direct-client <address> ' +
         'for each one confirmed safe to leave on blue.'
     );
   }
   console.log(`\nBlue's client connections all come from PgBouncer, the jumpbox, or allowed addresses`);
+}
+
+async function getPgBouncerAddresses(): Promise<string[]> {
+  return (await lookup(PgbouncerConnection.host, { all: true })).map((a) => a.address);
+}
+
+type BusyBackend = { pid: number; state: string; seconds: number; query: string };
+
+/**
+ * Lists blue's backends serving PgBouncer that are in a transaction: running a query, or idle inside an open
+ * transaction. In transaction pooling mode, each one holds a server connection that PAUSE waits for.
+ * @param blueClient - Connection to blue.
+ * @param pgbouncerAddresses - PgBouncer's addresses, as blue sees its connections.
+ * @param minSeconds - Only include transactions open at least this long.
+ * @returns The backends, longest-running first.
+ */
+async function getBusyPgBouncerBackends(
+  blueClient: Client,
+  pgbouncerAddresses: string[],
+  minSeconds: number
+): Promise<BusyBackend[]> {
+  const result = await blueClient.query<BusyBackend>(
+    `SELECT pid, state,
+            floor(extract(epoch FROM now() - coalesce(xact_start, query_start)))::int AS seconds,
+            left(regexp_replace(query, '\\s+', ' ', 'g'), 100) AS query
+     FROM   pg_stat_activity
+     WHERE  backend_type = 'client backend'
+     AND    host(client_addr) = ANY($1)
+     AND    state IN ('active', 'idle in transaction', 'idle in transaction (aborted)')
+     AND    now() - coalesce(xact_start, query_start) >= make_interval(secs => $2)
+     ORDER  BY seconds DESC`,
+    [pgbouncerAddresses, minSeconds]
+  );
+  return result.rows;
+}
+
+function describeBackends(backends: BusyBackend[]): string {
+  const shown = backends.slice(0, 3).map((b) => `pid ${b.pid} ${b.state} ${b.seconds} s: ${b.query}`);
+  return shown.join('; ') + (backends.length > shown.length ? `; and ${backends.length - shown.length} more` : '');
+}
+
+type WaitForNoLongTransactionsParams = {
+  blueClient: Client;
+  pgbouncerAddresses: string[];
+  seconds: number;
+  maxWaitMs: number;
+};
+
+/**
+ * Waits until no transaction through PgBouncer has been open on blue for `seconds` or more. PAUSE waits for every
+ * open transaction to end, and client requests queue at PgBouncer the whole time, so starting it while a long query
+ * runs stalls traffic for up to that query's statement_timeout. Gives up after `maxWaitMs`, before pausing anything.
+ * @param params - The parameters.
+ * @param params.blueClient - Connection to blue.
+ * @param params.pgbouncerAddresses - PgBouncer's addresses, as blue sees its connections.
+ * @param params.seconds - Transactions open this long or longer block the pause.
+ * @param params.maxWaitMs - How long to wait before giving up.
+ */
+async function waitForNoLongTransactions({
+  blueClient,
+  pgbouncerAddresses,
+  seconds,
+  maxWaitMs,
+}: WaitForNoLongTransactionsParams): Promise<void> {
+  const start = Date.now();
+  for (;;) {
+    const long = await getBusyPgBouncerBackends(blueClient, pgbouncerAddresses, seconds);
+    const elapsed = Date.now() - start;
+    if (!long.length) {
+      console.log(`No transaction through PgBouncer has been open on blue for ${seconds} s or more`);
+      return;
+    }
+    console.log(
+      `Waiting ${elapsed} ms so far for ${long.length} transaction(s) open ${seconds} s or more on blue to end: ` +
+        describeBackends(long)
+    );
+    if (elapsed >= maxWaitMs) {
+      throw new Error(
+        `Transactions open ${seconds} s or more were still running on blue after ${maxWaitMs} ms; nothing was ` +
+          'paused. Rerun at a quieter moment, or raise --quiet-wait-ms.'
+      );
+    }
+    await sleep(1000);
+  }
+}
+
+type PauseWithMonitoringParams = {
+  pgbouncerClient: Client;
+  blueClient: Client;
+  pgbouncerAddresses: string[];
+  dbName: string;
+  dryRun: boolean;
+  pauseCancelAfterMs: number;
+};
+
+/**
+ * Pauses PgBouncer's database, logging every second which of blue's backends PAUSE still waits for. Once it has
+ * waited `pauseCancelAfterMs`, cancels their queries, or terminates the ones idle inside a transaction, so client
+ * requests queue for seconds rather than until the slowest query's statement_timeout. Those requests fail.
+ * @param params - The parameters.
+ * @param params.pgbouncerClient - Connection to PgBouncer's admin console.
+ * @param params.blueClient - Connection to blue.
+ * @param params.pgbouncerAddresses - PgBouncer's addresses, as blue sees its connections.
+ * @param params.dbName - The PgBouncer database to pause.
+ * @param params.dryRun - Whether to only simulate the pause.
+ * @param params.pauseCancelAfterMs - How long PAUSE may wait before its stragglers are canceled.
+ */
+async function pauseWithMonitoring({
+  pgbouncerClient,
+  blueClient,
+  pgbouncerAddresses,
+  dbName,
+  dryRun,
+  pauseCancelAfterMs,
+}: PauseWithMonitoringParams): Promise<void> {
+  if (dryRun) {
+    const busy = await getBusyPgBouncerBackends(blueClient, pgbouncerAddresses, 0);
+    console.log(
+      DRY_RUN_PREFIX +
+        `PAUSE would now wait for ${busy.length} transaction(s) on blue` +
+        (busy.length ? ': ' + describeBackends(busy) : '')
+    );
+    await pauseDatabase({ pgbouncerClient, dbName, dryRun });
+    return;
+  }
+
+  const start = Date.now();
+  let paused = false;
+  const pause = pauseDatabase({ pgbouncerClient, dbName, dryRun }).finally(() => {
+    paused = true;
+  });
+  // Keep a rejected pause from going unhandled while the loop sleeps; it is awaited below
+  pause.catch(() => undefined);
+
+  for (;;) {
+    await Promise.race([pause.catch(() => undefined), sleep(1000)]);
+    if (paused) {
+      break;
+    }
+    const elapsed = Date.now() - start;
+    try {
+      const busy = await getBusyPgBouncerBackends(blueClient, pgbouncerAddresses, 0);
+      console.log(
+        `PAUSE has waited ${elapsed} ms for ${busy.length} transaction(s) on blue: ${describeBackends(busy)}`
+      );
+      if (elapsed >= pauseCancelAfterMs) {
+        for (const backend of busy) {
+          const fn = backend.state === 'active' ? 'pg_cancel_backend' : 'pg_terminate_backend';
+          await blueClient.query(`SELECT ${fn}($1)`, [backend.pid]);
+          console.log(`Ran ${fn}(${backend.pid}) on blue so PAUSE can finish: ${describeBackends([backend])}`);
+        }
+      }
+    } catch (err) {
+      console.error('Error checking the transactions PAUSE waits for:', err);
+    }
+  }
+  await pause;
+  console.log(`PAUSE took ${Date.now() - start} ms`);
+}
+
+type CheckPgBouncerClientLimitParams = { ssh: NodeSSH; pgbouncerClient: Client; lookbackMinutes: number };
+
+/**
+ * Fails if PgBouncer recently turned clients away for reaching max_client_conn, or already uses half of it. During
+ * the pause, waiting requests make the servers' pools open more connections, so a limit already reached in normal
+ * traffic fails thousands of requests during the cutover.
+ * @param params - The parameters.
+ * @param params.ssh - SSH connection to the PgBouncer server.
+ * @param params.pgbouncerClient - Connection to PgBouncer's admin console.
+ * @param params.lookbackMinutes - How far back to search PgBouncer's log.
+ */
+async function checkPgBouncerClientLimit({
+  ssh,
+  pgbouncerClient,
+  lookbackMinutes,
+}: CheckPgBouncerClientLimitParams): Promise<void> {
+  const config = await pgbouncerClient.query<{ key: string; value: string }>('SHOW CONFIG');
+  const maxClientConn = Number(config.rows.find((row) => row.key === 'max_client_conn')?.value);
+  const lists = await pgbouncerClient.query<{ list: string; items: string | number }>('SHOW LISTS');
+  const usedClients = Number(lists.rows.find((row) => row.list === 'used_clients')?.items);
+  if (!Number.isFinite(maxClientConn) || !Number.isFinite(usedClients)) {
+    throw new Error('Could not read max_client_conn (SHOW CONFIG) or used_clients (SHOW LISTS) from PgBouncer');
+  }
+  console.log(`\nPgBouncer has ${usedClients} clients; max_client_conn is ${maxClientConn}`);
+  if (usedClients * 2 > maxClientConn) {
+    throw new Error(
+      `PgBouncer already uses more than half of max_client_conn (${usedClients} of ${maxClientConn}); raise it ` +
+        'before the cutover (see docs/pgbouncer-setup.md)'
+    );
+  }
+
+  const { stdout, stderr, code } = await ssh.execCommand(
+    `sudo journalctl -u pgbouncer --since '${lookbackMinutes} min ago' --no-pager -o short-iso`
+  );
+  if (code !== 0) {
+    throw new Error(`Error reading PgBouncer's journal: ${stderr}`);
+  }
+  const lines = stdout.split('\n');
+  // PgBouncer logs a stats line every minute; none means the journal isn't receiving its log
+  if (!lines.some((line) => line.includes('stats:'))) {
+    throw new Error(
+      `PgBouncer's journal has no stats lines from the last ${lookbackMinutes} minutes, so it can't be checked ` +
+        'for max_client_conn rejections'
+    );
+  }
+  const rejected = lines.filter((line) => line.includes('max_client_conn'));
+  if (rejected.length) {
+    console.log(rejected.slice(-5).join('\n'));
+    throw new Error(
+      `PgBouncer turned away ${rejected.length} client connections for max_client_conn in the last ` +
+        `${lookbackMinutes} minutes; raise it before the cutover (see docs/pgbouncer-setup.md)`
+    );
+  }
+  console.log(`PgBouncer turned away no clients for max_client_conn in the last ${lookbackMinutes} minutes`);
 }
 
 type UpdatePgbouncerParams = {
@@ -660,6 +926,7 @@ function parsePositiveInteger(value: string): number {
 }
 
 if (require.main === module) {
+  timestampConsole();
   program.option('--dry-run', 'Runs in Dry Run mode', true);
   program.option('--no-dry-run', 'Does NOT run in Dry Run mode');
   program.addOption(equivalencyStartOption);
@@ -684,14 +951,60 @@ if (require.main === module) {
       .argParser(parsePositiveInteger)
       .makeOptionMandatory()
   );
+  program.addOption(
+    new Option(
+      '--long-transaction-seconds <s>',
+      'after confirmation, wait to pause until no transaction through PgBouncer has been open on blue this long'
+    )
+      .argParser(parsePositiveInteger)
+      .default(5)
+  );
+  program.addOption(
+    new Option(
+      '--quiet-wait-ms <ms>',
+      'how long to wait for those long transactions to end before giving up, with nothing paused'
+    )
+      .argParser(parsePositiveInteger)
+      .default(60_000)
+  );
+  program.addOption(
+    new Option(
+      '--pause-cancel-after-ms <ms>',
+      'once PAUSE has waited this long, cancel the queries it waits for on blue (those requests fail)'
+    )
+      .argParser(parsePositiveInteger)
+      .default(5000)
+  );
+  program.addOption(
+    new Option(
+      '--max-client-conn-lookback-minutes <minutes>',
+      "how far back to search PgBouncer's journal for max_client_conn rejections; at least 2, so it holds a stats line"
+    )
+      .argParser(parsePositiveInteger)
+      .default(10)
+  );
   program.parse(process.argv);
 
-  const { dryRun, equivalencyStart, allowDirectClient, maxPrecheckLagBytes, replicationWaitMs } = program.opts<{
+  const {
+    dryRun,
+    equivalencyStart,
+    allowDirectClient,
+    maxPrecheckLagBytes,
+    replicationWaitMs,
+    longTransactionSeconds,
+    quietWaitMs,
+    pauseCancelAfterMs,
+    maxClientConnLookbackMinutes,
+  } = program.opts<{
     dryRun: boolean;
     equivalencyStart: string;
     allowDirectClient: string[];
     maxPrecheckLagBytes: number;
     replicationWaitMs: number;
+    longTransactionSeconds: number;
+    quietWaitMs: number;
+    pauseCancelAfterMs: number;
+    maxClientConnLookbackMinutes: number;
   }>();
   console.log(`dryRun=${dryRun}\n`);
 
@@ -728,6 +1041,10 @@ if (require.main === module) {
         allowedDirectClients: allowDirectClient,
         maxPrecheckLagBytes,
         replicationWaitMs,
+        longTransactionSeconds,
+        quietWaitMs,
+        pauseCancelAfterMs,
+        maxClientConnLookbackMinutes,
       })
         .catch(exit)
         .finally(() => {

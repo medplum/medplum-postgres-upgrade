@@ -80,15 +80,11 @@ using SSL. If you do opt to use a self-signed certificate, you must ensure Postg
 ```
 cd /etc/pgbouncer
 
-# generate private key for accepting client connections
-# requires a passphrase to be entered (write it down somewhere just incase)
-sudo openssl genrsa -des3 -out server.key 2048
-
-# removes the passphrase
-sudo openssl rsa -in server.key -out server.key
+# generate an unencrypted Ed25519 private key for accepting client connections
+sudo openssl genpkey -algorithm ED25519 -out server.key
 
 # generate a certificate for the private key
-sudo openssl req -new -key server.key -days 3650 -out server.crt -x509 -subj '/C=US/ST=California/L=San Francisco/O=Medplum/CN=foobar'
+sudo openssl req -new -key server.key -days 3650 -out server.crt -x509 -subj '/C=US/ST=California/L=San Francisco/O=Medplum/CN=pgbouncer'
 
 # lock down permissions
 sudo chown postgres:postgres server.*
@@ -108,12 +104,13 @@ Create the file `/etc/pgbouncer/common.pgbouncer.ini` with the following content
 
 ```
 [pgbouncer]
-# A good starting point is to match your database's `max_connections`.
-# The RDS postgres default formula is LEAST({DBInstanceClassMemory/9531392},5000)
-# Your current value can be determined with `SHOW max_connections;`
-# From the PgBouncer docs: When this setting is increased, then the file descriptor limits in the operating system
-# might also have to be increased. https://www.pgbouncer.org/config.html
-max_client_conn = 400
+# Client connections from all servers combined. Size it to the sum of every server task's pool maximum
+# (`database.maxConnections`, default 50), background workers included, doubled for a rolling deploy, when old and
+# new tasks connect at once. While the cutover's PAUSE holds requests, the servers' pools grow to their maximum, so a
+# limit sized for normal traffic turns away thousands of requests. For example, 24 server tasks and 5 workers with
+# 40 connections each need (24 + 5) x 40 x 2 = 2320. Each client uses a file descriptor; raise PgBouncer's
+# LimitNOFILE to match (see "Raise PgBouncer's file descriptor limit" below).
+max_client_conn = 3000
 
 logfile = /var/log/postgresql/pgbouncer.log
 pidfile = /var/run/postgresql/pgbouncer.pid
@@ -180,6 +177,23 @@ echo -n "md5"; printf %s "$(cat mypassword.txt)" | md5sum | awk '{print $1}'; rm
 The output for the `medplum` and `12345` combination should be `md5f740f98ed462f2f7af7a677b685be54c`. Note the
 above command deletes the file containing the plaintext password to cleanup after itself. Repeat as necessary
 for each username/password combination.
+
+### Raise PgBouncer's file descriptor limit
+
+PgBouncer uses a file descriptor for each client and each server connection: up to `max_client_conn` plus every
+database's `pool_size`. Check the limit systemd gives it:
+
+```
+cat /proc/$(pgrep -x pgbouncer)/limits | grep 'open files'
+```
+
+If the soft limit is below about 16384, raise it. The restart in the next step applies it.
+
+```
+sudo mkdir -p /etc/systemd/system/pgbouncer.service.d
+printf '[Service]\nLimitNOFILE=16384\n' | sudo tee /etc/systemd/system/pgbouncer.service.d/limits.conf
+sudo systemctl daemon-reload
+```
 
 ### Create symlinks and update permissions
 

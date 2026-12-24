@@ -1,6 +1,26 @@
 import { InvalidArgumentError, Option } from 'commander';
 import readline from 'node:readline';
+import { format } from 'node:util';
 import { disconnectAll } from './db';
+
+/**
+ * Prefixes every line console.log, info, warn, and error print with an ISO 8601 UTC timestamp. console.table prints
+ * through console.log, so table lines get one too. Blank lines stay blank.
+ */
+export function timestampConsole(): void {
+  for (const method of ['log', 'info', 'warn', 'error'] as const) {
+    const write = console[method].bind(console);
+    console[method] = (...args: unknown[]): void => {
+      const timestamp = new Date().toISOString();
+      write(
+        format(...args)
+          .split('\n')
+          .map((line) => (line ? `${timestamp} ${line}` : line))
+          .join('\n')
+      );
+    };
+  }
+}
 
 export const DRY_RUN_PREFIX = 'DRY RUN: ';
 export function prefix(dryRun: boolean): string {

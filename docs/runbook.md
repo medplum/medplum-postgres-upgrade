@@ -21,7 +21,7 @@ Secret and SSM parameter names in this runbook are from the previous upgrade; co
 | green initial LSN | e.g. 0/F09A41E0 |
 | equivalency start (UTC) | e.g. 2026-12-10 15:00:00 (~30 minutes before green clone created) |
 | max precheck lag bytes | e.g. 1048576; see "Choose the switchover's replication lag thresholds" |
-| replication wait ms | e.g. 2000; see "Choose the switchover's replication lag thresholds" |
+| replication wait ms | e.g. 5000; see "Choose the switchover's replication lag thresholds" |
 | extensions upgraded | e.g. btree_gist 1.7 --> 1.8, pg_stat_statements 1.10 --> 1.12 |
 | ReaderDatabaseSecret value | e.g. arn:aws:secretsmanager:us-east-1:123412341234:secret:MedplumProdDatabaseReaderInstance-xxxxxx |
 | readonlyDatabase.* parameters | e.g. disableConnectionConfiguration = true, ssl.require = true |
@@ -70,7 +70,18 @@ Secret and SSM parameter names in this runbook are from the previous upgrade; co
     - [ ]  Include the logical replication settings above so the next upgrade needs no restart
     - [ ]  Compare each parameter's type and allowed values in a PG18 group before copying it; some changed. PG18's `log_connections` takes a list of connection stages instead of a boolean: `receipt,authentication,authorization` is what `1` meant, and `1` is rejected.
     - [ ]  Leave out a fixed `effective_cache_size` if green's instance class differs from blue's. A fixed value sized for blue is wrong for green; AWS's default is a formula on the instance's memory (set on the instance parameter group), so it follows the class.
-    - [ ]  Decide `rds.force_ssl`: Aurora PostgreSQL 17+ defaults it to 1 (16 defaults to 0), and `--source user` above does not list defaults. Check blue with `SHOW rds.force_ssl;`. If blue is 0, either set 0 explicitly in the PG18 cluster group, or make sure the Medplum servers' database config uses SSL, since they connect directly to green after cutover. This repo's scripts already connect with SSL (see `db.config.template.json`)
+    - [ ]  Decide `rds.force_ssl`: Aurora PostgreSQL 17+ defaults it to 1 (16 defaults to 0), and `--source user` above does not list defaults. Aurora doesn't expose it to SQL (`SHOW rds.force_ssl;` fails with "unrecognized configuration parameter"), so read blue's cluster parameter group instead; source `user` means it's set explicitly, `system` or `engine-default` that it's the default. If blue is 0, either set 0 explicitly in the PG18 cluster group, or make sure the Medplum servers' database config uses SSL, since they connect directly to green after cutover. This repo's scripts already connect with SSL (see `db.config.template.json`)
+
+    ```bash
+    aws rds describe-db-cluster-parameters --db-cluster-parameter-group-name <blue-cluster-param-group> \
+      --query "Parameters[?ParameterName=='rds.force_ssl'].[ParameterValue,Source]" --output text
+    ```
+
+    ```sql
+    -- whether this session is encrypted; expect t
+    SELECT ssl, version FROM pg_stat_ssl WHERE pid = pg_backend_pid();
+    ```
+
 - [ ]  Set up the jumpbox and PgBouncer security groups before provisioning PgBouncer and the jumpbox; see [Security groups](#security-groups) below
     - [ ]  Create the jumpbox and PgBouncer security groups in the Medplum VPC, with the rules marked "add (new SG)" for them
     - [ ]  Add the rules marked "add" to blue's database security group; green's gets its rules in the next step. If the database security groups are managed by infrastructure as code (Terraform, CDK), add the rules there; rules added by hand drift from it.
@@ -89,6 +100,17 @@ Secret and SSM parameter names in this runbook are from the previous upgrade; co
     - [ ]  Ignore "The parameter max_wal_senders was set to a value incompatible with replication. It has been adjusted from 10 to 20." events on the clone; `SHOW max_wal_senders` still returns the parameter group's value
     - [ ]  Connect and run the post-upgrade steps below: the extension updates and the missing-statistics `ANALYZE` (about 3 minutes for 81 tables in the rehearsal). `ANALYZE` errors here are cutover blockers on green too.
     - [ ]  Delete the clone, then the **manual** snapshot the upgrade created (`preupgrade-<cluster>-<from>-to-<to>-<timestamp>`); a manual snapshot is kept until deleted
+- [ ]  List every database client that doesn't go through the Medplum servers' config switch. After cutover, anything still connected to blue writes where green never sees it, or reads stale data.
+    - [ ]  On blue's writer and on each reader's instance endpoint (not `cluster-ro`; `pg_stat_activity` is per instance), group connections by client. Expect the Medplum servers' tasks, the jumpbox, and `rdsadmin` (RDS itself, no `client_addr`)
+
+        ```sql
+        SELECT client_addr, usename, application_name, count(*)
+        FROM pg_stat_activity WHERE backend_type = 'client backend'
+        GROUP BY 1, 2, 3 ORDER BY 4 DESC;
+        ```
+
+    - [ ]  That query only sees what is connected right now, and misses scheduled jobs. Also list the network interfaces in every security group blue's database security group admits (`aws ec2 describe-network-interfaces --filters Name=group-id,Values=<sg>`): ECS tasks, Lambda functions, EC2 instances
+    - [ ]  For each client other than the Medplum servers, decide how it moves: through PgBouncer, paused for the cutover, or repointed to green right after it with `--allow-direct-client`. A scheduled Lambda that loads the servers' config (e.g. `MEDPLUM_CONFIG=aws:<region>:/medplum/<env>/`) may only follow the secret changes in new execution environments; warm ones can keep the connection details they loaded at startup. Pausing its schedule over the cutover avoids depending on either.
 - [ ]  Provision PgBouncer server based on`docs/pgbouncer-setup.md`
     - [ ]  On PgBouncer, verify `sudo apt update` and `nc -zv <blue-host> 5432` succeed; see "Verify network access" in `docs/pgbouncer-setup.md`
 - [ ]  Provision jumpbox server
@@ -211,26 +233,49 @@ Secret and SSM parameter names in this runbook are from the previous upgrade; co
 - [ ]  On green, upgrade extensions to newest versions. The rehearsal needed `btree_gist` 1.7 → 1.8 (203 indexes use it; the update took 1 s) and `pg_stat_statements` 1.10 → 1.12
     
     ```sql
-    SELECT extname, extversion FROM pg_extension ORDER BY extname;
-    SELECT name, max(version) FROM pg_available_extension_versions WHERE name IN (SELECT extname FROM pg_extension) GROUP BY name ORDER BY name;
+    -- default_version is what UPDATE installs; max(version) from pg_available_extension_versions compares
+    -- versions as text, so it reports 1.9 over 1.12
+    SELECT name, installed_version, default_version
+    FROM pg_available_extensions
+    WHERE installed_version IS NOT NULL AND installed_version <> default_version
+    ORDER BY name;
     
-    ALTER EXTENSION extension_name UPDATE TO 'new_version';
+    ALTER EXTENSION extension_name UPDATE;
     ```
 
 - [ ]  On green, analyze the tables `pg_upgrade` left without statistics. Its log says "Some statistics are not transferred by pg_upgrade": PG18 keeps column statistics but not extended statistics, and tables that were never analyzed on blue (e.g. rarely used resource types below autovacuum's analyze threshold, or columns added by migrations since their last analyze) have none either. In the rehearsal this was 81 tables and took about 3 minutes.
     - The PG18 cluster parameter group's `statement_timeout` (60 s) applies to maintenance sessions too, and `idle_in_transaction_session_timeout` (30 s) ends sessions left in `BEGIN`; lift the statement timeout for the session.
+    - Not `vacuumdb --missing-stats-only`: it reads `pg_statistic`, which only a true superuser can read, and fails on RDS with "permission denied for table pg_statistic". The query below finds the same tables through `pg_stats` and `pg_stats_ext`, which show a table's statistics to its owner. It skips empty tables, which never get statistics, and doesn't check index expressions; the full `ANALYZE` before cutover covers those.
+    - [ ]  Save the query as `missing-stats.sql`, then list the tables (add `\g`), analyze them (add `\gexec`), and list again; the second list must be empty. Any `ERROR` blocks cutover: since PG17, `ANALYZE` runs index-expression functions with a restricted `search_path`.
 
-    ```bash
-    PGOPTIONS='-c statement_timeout=0' vacuumdb --host <green-host> --username <admin-user> --all --analyze-in-stages --missing-stats-only
+    ```sql
+    \timing on
+    SELECT format('ANALYZE %I.%I;', n.nspname, c.relname)
+    FROM pg_class c
+    JOIN pg_namespace n ON n.oid = c.relnamespace
+    WHERE c.relkind IN ('r', 'p', 'm')
+      AND n.nspname NOT IN ('pg_catalog', 'information_schema') AND n.nspname !~ '^pg_toast'
+      AND c.reltuples <> 0
+      AND (
+        EXISTS (
+          SELECT 1 FROM pg_attribute a
+          WHERE a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped
+            AND a.attstattarget IS DISTINCT FROM 0
+            AND NOT EXISTS (SELECT 1 FROM pg_stats s
+                            WHERE s.schemaname = n.nspname AND s.tablename = c.relname AND s.attname = a.attname))
+        OR EXISTS (
+          SELECT 1 FROM pg_statistic_ext e
+          WHERE e.stxrelid = c.oid
+            AND NOT EXISTS (SELECT 1 FROM pg_stats_ext se
+                            WHERE se.statistics_schemaname = n.nspname AND se.statistics_name = e.stxname))
+      )
+    ORDER BY 1
     ```
 
-- [ ]  Optional: on green, re-store the master user's password as SCRAM. A cluster created on older Aurora versions may store it as MD5; PG18 still accepts MD5, but MD5 passwords are deprecated in PostgreSQL 18, and the RDS Data API (and the console's query editor) only accept SCRAM-stored passwords on PostgreSQL 14+. Setting the **same** password again stores it with PG18's default `password_encryption` (`scram-sha-256`) and doesn't affect existing clients. Pass the password through a private file, not the command line:
-
     ```bash
-    umask 077; f=$(mktemp)
-    aws secretsmanager get-secret-value --secret-id <database secret> --query SecretString --output text \
-      | jq '{DBClusterIdentifier: "<green cluster id>", MasterUserPassword: .password, ApplyImmediately: true}' > "$f"
-    aws rds modify-db-cluster --cli-input-json "file://$f"; rm -f "$f"
+    (cat missing-stats.sql; echo '\g') | psql -h <green-host> -U <admin-user> -d medplum
+    (cat missing-stats.sql; echo '\gexec') | PGOPTIONS='-c statement_timeout=0' \
+      psql -h <green-host> -U <admin-user> -d medplum -v ON_ERROR_STOP=1 2>&1 | tee analyze-green.log
     ```
 
 - [ ]  On green, create subscription. transaction and SET LOCALs to prevent password being logged.
@@ -309,10 +354,22 @@ Secret and SSM parameter names in this runbook are from the previous upgrade; co
 
     - [ ]  Watch replication lag (the dashboard, or the monitoring query above) for a few minutes and note the largest steady value
     - [ ]  `--max-precheck-lag-bytes`: 2× the largest steady lag, or `wal_bytes_per_sec` × 20, whichever is larger, and at least 1048576 (1 MB). The precheck waits up to 60 seconds for lag to drop to it; it only gates on replication being healthy and close to caught up
-    - [ ]  `--replication-wait-ms`: how long the paused switchover waits for lag to reach 0 before resuming on blue. Start at 2000; the dry run and staging cutover print `Replication lag converged in N ms`, so use at least 3× the largest N seen. Client requests queue at PgBouncer for the whole pause, so stay at or below about 5000
-- [ ]  On green, analyze the database after replication has caught up. (staging took 20 minutes)
-    - PG18 upgrades retain most optimizer statistics, but not extended statistics (`CREATE STATISTICS`), and the retained statistics predate everything replicated since the clone; run it anyway.
-    - Treat errors as a cutover blocker: since PG17, ANALYZE runs index-expression functions with `search_path = pg_catalog, pg_temp`, so functions referencing unqualified `public` objects fail here.
+    - [ ]  `--replication-wait-ms`: how long the paused switchover waits for lag to reach 0 before resuming on blue. It's a ceiling: the wait ends as soon as lag reaches 0, so a higher value costs nothing when replication drains. It only matters when lag doesn't reach 0: client requests queue at PgBouncer for the whole wait, then the switchover resumes on blue and you can rerun it. Use the longest pause you accept, at most about 5000. The dry run can't measure it: it doesn't pause traffic, so its wait usually times out, which it reports and ignores
+- [ ]  Optional: on green, analyze the whole database after replication has caught up (staging took 20 minutes; prod took over 2 hours in 2024). Upgrading to PG18 or later keeps blue's statistics, and the missing-statistics step above filled the gaps, so this mostly refreshes statistics autovacuum maintains anyway; it can also run after cutover, online. Before 18, `pg_upgrade` kept no statistics, so it's required.
+    - Errors are a cutover blocker: since PG17, ANALYZE runs index-expression functions with `search_path = pg_catalog, pg_temp`, so functions referencing unqualified `public` objects fail. If you skip it, check for such indexes instead; autovacuum's analyze would fail on them the same way after cutover.
+
+    ```sql
+    -- expression and partial indexes calling functions outside pg_catalog; expect no rows,
+    -- or check each function's search_path setting (proconfig) or body
+    SELECT DISTINCT i.indexrelid::regclass AS index, p.oid::regprocedure AS function, p.proconfig
+    FROM pg_index i
+    JOIN pg_depend d ON d.classid = 'pg_class'::regclass AND d.objid = i.indexrelid AND d.refclassid = 'pg_proc'::regclass
+    JOIN pg_proc p ON p.oid = d.refobjid
+    WHERE (i.indexprs IS NOT NULL OR i.indpred IS NOT NULL)
+      AND p.pronamespace <> 'pg_catalog'::regnamespace;
+    ```
+
+    - To run it:
     
     ```sql
     -- ANALYZE can take a while depending on the size of your database and server, so set a high timeout
@@ -335,6 +392,10 @@ Secret and SSM parameter names in this runbook are from the previous upgrade; co
 
 ## 1 hour before maintenance window
 
+Do each server config change as its own deploy, and check its effect before the next one. If something degrades, you know which change caused it.
+
+- [ ]  Stop the servers from running migrations at startup: create `/medplum/prod/database.runMigrations` with value `false`. The startup migration lock (`pg_try_advisory_lock`, then `pg_advisory_unlock`) is a session lock, and PgBouncer's transaction mode runs each statement on whichever server connection is free. The unlock then lands on another connection, the lock leaks on a pooled one, and new tasks fail with `Failed to acquire migration lock` (Postgres logs `you don't own a lock of type ExclusiveLock`). The setting also skips post-deploy migrations; the schema freeze rules out both until cutover
+- [ ]  Check PgBouncer's `max_client_conn` covers every server's pool during a rolling deploy; see `docs/pgbouncer-setup.md`
 - [ ]  Remove usage of readers from server config
     - [ ]  Copy arn stored in value of `/medplum/prod/ReaderDatabaseSecrets` to table above
     - [ ]  Record every `/medplum/prod/readonlyDatabase.*` parameter and its value in `readonlyDatabase.* parameters` in table above
@@ -354,14 +415,17 @@ Secret and SSM parameter names in this runbook are from the previous upgrade; co
 ## Cutover during maintenance window
 
 - [ ]  Query CloudWatch logs for 500s
+- [ ]  Disable data-warehouse lambda schedule
 - [ ]  Run `npm run dashboard` (or `npm run dashboard:opentui`) in a separate tmux pane
 - [ ]  Run `npx tsx src/switchover.ts --dry-run --equivalency-start '<equivalency start>' --max-precheck-lag-bytes <max precheck lag bytes> --replication-wait-ms <replication wait ms>`
-    - [ ]  Review output
+    - [ ]  Review output. A `DRY RUN: Replication lag did not reach 0` line is expected: traffic isn't paused
+    - [ ]  The precheck fails if PgBouncer uses more than half of `max_client_conn`, or turned clients away for it in the last 10 minutes (`--max-client-conn-lookback-minutes`); raise the limit before continuing
     - [ ]  If the precheck lists blue client connections that bypass PgBouncer, move writers to PgBouncer before continuing; anything they write to blue after cutover never reaches green. A read-only client you will repoint to green after cutover (e.g. ClickHouse's `postgresql()` from EKS) can be allowed with `--allow-direct-client <address>` on both switchover runs
 - [ ]  Start k6 run 3 (`cutover`): `cd k6 && make constant RUN=cutover`
 - [ ]  Wait for no elevated load, batch jobs, etc. before continuing
 - [ ]  Run `npx tsx src/switchover.ts --no-dry-run --equivalency-start '<equivalency start>' --max-precheck-lag-bytes <max precheck lag bytes> --replication-wait-ms <replication wait ms>`
     - [ ]  Review output
+    - `PAUSE` doesn't return until every transaction through PgBouncer ends, and client requests queue at PgBouncer meanwhile. So after you confirm, the script waits until no transaction has been open on blue for 5 seconds (`--long-transaction-seconds`), logging the ones it waits for, and gives up after 60 seconds (`--quiet-wait-ms`) with nothing paused. While `PAUSE` waits, it logs the transactions every second; after 5 seconds (`--pause-cancel-after-ms`), it cancels their queries, or terminates the ones idle in a transaction, and those requests fail
 - [ ]  Ensure server working as expected
 - [ ]  Repoint every client allowed with `--allow-direct-client` (e.g. ClickHouse's `postgresql()` from EKS) to green; until then it reads blue's data as of cutover
 - [ ]  Review Cloudwatch logs for 500s
@@ -407,17 +471,28 @@ Secret and SSM parameter names in this runbook are from the previous upgrade; co
     
 - [ ]  Remove PgBouncer from server config
     - [ ]  Update Secret pointed to by `/medplum/prod/DatabaseSecrets` with value from `DB secret w/ green` in table above
+    - [ ]  Delete `/medplum/prod/database.runMigrations`; with direct connections to green, the migration lock works again
     - [ ]  Redeploy
 - [ ]  Add usage of GREEN readers to server config
     - [ ]  Update ReaderDatabaseSecrets with value from `reader DB secret w/ green` in table above
     - [ ]  Create `/medplum/prod/ReaderDatabaseSecrets` with value of `ReaderDatabaseSecret value` in table above
     - [ ]  Recreate each parameter in `readonlyDatabase.* parameters` in table above
     - [ ]  Redeploy
+- [ ]  Enable data-warehouse lambda schedule
 
 ## Next day
 
 - [ ]  Rectify CDK config with new RDS cluster (w/o any shutdowns/replacements)
 - [ ]  Delete the k6 test Communications if unwanted; their identifier systems start with `pg-upgrade-`
+- [ ]  Optional, once PgBouncer is out of the path: on green, re-store the master user's password as SCRAM. A cluster created on older Aurora versions may store it as MD5; PG18 still accepts MD5, but MD5 passwords are deprecated in PostgreSQL 18, and the RDS Data API (and the console's query editor) only accept SCRAM-stored passwords on PostgreSQL 14+. Setting the **same** password again stores it with PG18's default `password_encryption` (`scram-sha-256`); clients that have the plaintext password (the Medplum servers, psql) don't notice. Not before cutover: PgBouncer's `userlist.txt` holds only the password's MD5 hash, which can't answer a SCRAM challenge, so PgBouncer could no longer log in to green. Pass the password through a private file, not the command line:
+
+    ```bash
+    umask 077; f=$(mktemp)
+    aws secretsmanager get-secret-value --secret-id <database secret> --query SecretString --output text \
+      | jq '{DBClusterIdentifier: "<green cluster id>", MasterUserPassword: .password, ApplyImmediately: true}' > "$f"
+    aws rds modify-db-cluster --cli-input-json "file://$f"; rm -f "$f"
+    ```
+
 - [ ]  Shutdown/terminate blue database
     - [ ]  If blue was a global database, remove its secondary and global database too
     - [ ]  Remove the rules between blue's and green's database security groups, then blue's database security group itself, if nothing else uses it; green's version-free security group is the one the next upgrade reuses
